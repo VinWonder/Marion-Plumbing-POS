@@ -498,3 +498,253 @@ class FulfilmentFilter(admin.SimpleListFilter):
 ORDER_ACTIONS = {
     "pack": "Start packing", "dispatch": "Mark dispatched", "deliver": "Mark delivered / collected",
     "cancel": "Cancel unpaid order", "refund": "Refund and restock",
+}
+
+
+@admin.register(Order)
+class OrderAdmin(BranchScopedMixin, admin.ModelAdmin):
+    branch_field = "fulfillment_branch"
+    change_form_template = "admin/shop/order/change_form.html"
+    list_display = ["order_number", "placed_at", "customer_name", "phone", "fulfillment_branch", "fulfilment",
+                    "total", "status_badge"]
+    list_filter = ["status", "fulfillment_branch", FulfilmentFilter, "channel", ("placed_at", admin.DateFieldListFilter)]
+    search_fields = ["order_number", "customer__phone_e164", "customer__full_name"]
+    date_hierarchy = "placed_at"
+    list_per_page = 50
+    inlines = [PaymentInline]
+    actions = ["act_pack", "act_dispatch", "act_deliver", "act_cancel", "act_approve", "act_reject", "act_refund"]
+    fields = ["status_badge", "status_reason", "customer_link", "delivery_info", "items_table", "money",
+              "fulfillment_branch", "channel", "placed_at", "paid_at", "reservation_expires_at", "risk"]
+    readonly_fields = [f for f in fields if f != "status_reason"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("customer", "fulfillment_branch", "delivery_sub_county")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    # -- columns
+    @admin.display(ordering="customer__full_name", description="customer")
+    def customer_name(self, obj):
+        return obj.customer.full_name
+
+    @admin.display(description="phone")
+    def phone(self, obj):
+        return "0" + obj.customer.phone_e164[-9:]
+
+    @admin.display(description="fulfilment")
+    def fulfilment(self, obj):
+        return f"Delivery · {obj.delivery_sub_county.name}" if obj.delivery_sub_county_id else "Pickup"
+
+    @admin.display(ordering="total_kes", description="total")
+    def total(self, obj):
+        return kes(obj.total_kes)
+
+    @admin.display(ordering="status", description="status")
+    def status_badge(self, obj):
+        return badge(obj.get_status_display(), STATUS_TONE.get(obj.status, ""))
+
+    # -- detail
+    @admin.display(description="customer")
+    def customer_link(self, obj):
+        url = reverse("admin:shop_customer_change", args=[obj.customer_id])
+        wa = "254" + obj.customer.phone_e164[-9:]
+        return format_html('<a href="{}">{}</a> · 0{} · <a href="https://wa.me/{}?text={}" target="_blank" rel="noopener">WhatsApp</a>'
+                           ' · {}', url, obj.customer.full_name, obj.customer.phone_e164[-9:], wa,
+                           f"Hello {obj.customer.full_name.split()[0]}, this is Marion about order {obj.order_number}.",
+                           obj.customer.get_kind_display())
+
+    @admin.display(description="delivery")
+    def delivery_info(self, obj):
+        if not obj.delivery_sub_county_id:
+            return format_html("Pickup at <strong>{}</strong>", obj.fulfillment_branch.name)
+        address = str(obj.delivery_address) if obj.delivery_address_id else obj.delivery_sub_county.name
+        d = getattr(obj, "delivery", None)
+        extra = ""
+        if d:
+            extra = format_html(" · {} · {} km · fee {}{}{}", d.vehicle_class, d.distance_km, kes(d.quoted_fee_kes),
+                                format_html(" · dispatched {}", timezone.localtime(d.dispatched_at).strftime("%d %b %H:%M")) if d.dispatched_at else "",
+                                format_html(" · delivered {}", timezone.localtime(d.delivered_at).strftime("%d %b %H:%M")) if d.delivered_at else "")
+        return format_html("<strong>{}</strong>{}", address, extra)
+
+    @admin.display(description="items")
+    def items_table(self, obj):
+        lines = services.order_lines(obj.pk)
+        body = format_html_join("", "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                                ((photo_html(l["sku"], 36), format_html("{}<br><small>{}</small>", l["name"], l["sku"]),
+                                  l["quantity"], kes(l["unit_price_kes"]), kes(l["line_total_kes"])) for l in lines))
+        return format_html("""<table class="mb-table"><thead><tr><th></th><th>Product</th><th>Qty</th><th>Unit</th>
+            <th>Line total</th></tr></thead><tbody>{}</tbody></table>""", body)
+
+    @admin.display(description="money")
+    def money(self, obj):
+        return format_html("Subtotal {} · Delivery {} · Discount {} · <strong>Total {}</strong>", kes(obj.subtotal_kes),
+                           kes(obj.delivery_fee_kes), kes(obj.discount_kes), kes(obj.total_kes))
+
+    @admin.display(description="fraud risk")
+    def risk(self, obj):
+        if obj.fraud_score is None:
+            return "-"
+        p = float(obj.fraud_score)
+        return badge(f"{p:.0%}", "bad" if p >= .5 else "warn" if p >= .2 else "ok")
+
+    def save_model(self, request, obj, form, change):
+        obj.save(update_fields=["status_reason"])       # only the note is edited here; status uses the buttons
+
+    # -- status changes
+    def _transition(self, request, orders, name):
+        if not request.user.has_perm("shop.change_order"):
+            raise PermissionDenied
+        if name == "refund" and not request.user.has_perm("shop.refund_order"):
+            raise PermissionDenied
+        done, failed = [], []
+        for order in orders:
+            try:
+                services.transition(order.pk, name, None, request.user)
+                done.append(order.order_number)
+            except ValidationError as exc:
+                failed.append(" ".join(exc.messages))
+        if done:
+            self.message_user(request, f"{ORDER_ACTIONS[name]}: {', '.join(done)}", messages.SUCCESS)
+            if name == "refund":
+                self.message_user(request, "Stock is back on the shelf. Send the M-Pesa reversal or refund to the customer.",
+                                  messages.WARNING)
+        for msg in failed:
+            self.message_user(request, msg, messages.ERROR)
+
+    def _review(self, request, orders, decision):
+        if not request.user.has_perm("shop.review_order"):
+            raise PermissionDenied
+        for order in orders:
+            try:
+                res = services.review_order(order.order_number, decision, f"{decision} by {request.user.get_username()}")
+                msg = f"{order.order_number}: {res['status'].replace('_', ' ')}"
+                if res.get("refund_due"):
+                    msg += " - refund due"
+                self.message_user(request, msg, messages.SUCCESS if decision == "approve" else messages.WARNING)
+            except Exception as exc:
+                self.message_user(request, f"{order.order_number}: {services.api_error_message(exc)}", messages.ERROR)
+
+    @admin.action(description="Start packing (paid orders)")
+    def act_pack(self, request, qs):
+        self._transition(request, qs, "pack")
+
+    @admin.action(description="Mark dispatched (delivery orders)")
+    def act_dispatch(self, request, qs):
+        self._transition(request, qs, "dispatch")
+
+    @admin.action(description="Mark delivered / collected")
+    def act_deliver(self, request, qs):
+        self._transition(request, qs, "deliver")
+
+    @admin.action(description="Cancel unpaid orders (releases reserved stock)")
+    def act_cancel(self, request, qs):
+        self._transition(request, qs, "cancel")
+
+    @admin.action(description="Approve orders held for review")
+    def act_approve(self, request, qs):
+        self._review(request, qs, "approve")
+
+    @admin.action(description="Reject orders held for review")
+    def act_reject(self, request, qs):
+        self._review(request, qs, "reject")
+
+    @admin.action(description="Refund and restock paid orders")
+    def act_refund(self, request, qs):
+        self._transition(request, qs, "refund")
+
+    def get_urls(self):
+        return [path("<path:object_id>/do/<str:name>/", self.admin_site.admin_view(self.do_action),
+                     name="shop_order_do")] + super().get_urls()
+
+    def do_action(self, request, object_id, name):
+        order = get_object_or_404(self.get_queryset(request), pk=object_id)
+        if request.method != "POST":
+            raise PermissionDenied
+        if name in ("approve", "reject"):
+            self._review(request, [order], name)
+        elif name in ORDER_ACTIONS:
+            self._transition(request, [order], name)
+        return HttpResponseRedirect(reverse("admin:shop_order_change", args=[order.pk]))
+
+    def render_change_form(self, request, context, *args, **kwargs):
+        order = context.get("original")
+        if order is not None:
+            buttons = [(n, ORDER_ACTIONS[n]) for n in services.allowed_transitions(order)
+                       if n != "refund" or request.user.has_perm("shop.refund_order")]
+            if order.status == "held_for_review" and request.user.has_perm("shop.review_order"):
+                buttons = [("approve", "Approve"), ("reject", "Reject")] + buttons
+            context["order_buttons"] = buttons if request.user.has_perm("shop.change_order") else []
+        return super().render_change_form(request, context, *args, **kwargs)
+
+
+# ----------------------------------------------------------------------------- customers
+class HasAccountFilter(admin.SimpleListFilter):
+    title = "online account"
+    parameter_name = "account"
+
+    def lookups(self, request, model_admin):
+        return [("yes", "Has an account"), ("no", "Guest only")]
+
+    def queryset(self, request, queryset):
+        if self.value() in ("yes", "no"):
+            return queryset.filter(has_account=self.value() == "yes")
+        return queryset
+
+
+class CustomerForm(forms.ModelForm):
+    class Meta:
+        model = Customer
+        fields = ["phone_e164", "full_name", "email", "kind", "kra_pin", "default_sub_county", "marketing_opt_in"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "phone_e164" in self.fields:
+            self.fields["phone_e164"].help_text = "e.g. 0712 345 678"
+        if "default_sub_county" in self.fields:
+            self.fields["default_sub_county"].queryset = SubCounty.objects.select_related("county")
+
+    def clean_phone_e164(self):
+        from api.schemas import normalize_phone
+        try:
+            phone = normalize_phone(self.cleaned_data["phone_e164"])
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from None
+        if Customer.objects.filter(phone_e164=phone).exclude(pk=self.instance.pk).exists():
+            raise ValidationError("A customer with this number already exists.")
+        return phone
+
+    def clean_email(self):
+        email = (self.cleaned_data.get("email") or "").strip() or None
+        if email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+            raise ValidationError("Check the email address")
+        if email and Customer.objects.filter(email__iexact=email).exclude(pk=self.instance.pk).exists():
+            raise ValidationError("Another customer already uses this email.")
+        return email
+
+    def clean_kra_pin(self):
+        pin = (self.cleaned_data.get("kra_pin") or "").strip().upper() or None
+        if pin and not re.match(r"^[AP][0-9]{9}[A-Z]$", pin):
+            raise ValidationError("KRA PIN looks like A123456789B")
+        return pin
+
+
+@admin.register(Customer)
+class CustomerAdmin(admin.ModelAdmin):
+    form = CustomerForm
+    change_form_template = "admin/shop/customer/change_form.html"
+    list_display = ["full_name", "phone", "kind", "account", "order_count", "created_at"]
+    list_filter = ["kind", HasAccountFilter, "marketing_opt_in"]
+    search_fields = ["phone_e164", "full_name", "email"]
+    list_per_page = 50
+    readonly_fields = ["account_info", "recent_orders", "created_at"]
+    actions = ["make_retail", "make_fundi", "make_contractor"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(
+            n_orders=Count("orders"),
+            has_account=Exists(CustomerCredential.objects.filter(customer=OuterRef("pk"))))
+
