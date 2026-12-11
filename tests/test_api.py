@@ -1,0 +1,250 @@
+"""End-to-end API tests against a seeded + trained database (see conftest.py)."""
+from __future__ import annotations
+
+import secrets
+import uuid
+
+import pytest
+
+from .conftest import ADMIN, stock
+
+NYM = 1  # Nyamakima - Charles Rubia branch id in the seeded data
+
+
+def new_phone() -> str:
+    return f"07{secrets.randbelow(10**8):08d}"
+
+
+def quote(client, items, fulfilment, phone=None, channel="web", expect=200):
+    r = client.post("/api/checkout/quote", json={
+        "items": [{"product_id": p, "quantity": q} for p, q in items], "fulfilment": fulfilment,
+        "customer_phone": phone, "channel": channel})
+    assert r.status_code == expect, r.text
+    return r.json()
+
+
+def checkout(client, quote_token, phone, name="Test Fundi", method="mpesa_stk", payer=None, device=None, headers=None):
+    r = client.post("/api/checkout", headers=headers or {}, json={
+        "quote_token": quote_token, "customer": {"phone": phone, "full_name": name},
+        "payment_method": method, "payer_phone": payer, "device_fingerprint": device})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def simulate(client, checkout_request_id, code=0):
+    r = client.post(f"/api/payments/simulate/stk/{checkout_request_id}", params={"result_code": code})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def order(client, number, token):
+    r = client.get(f"/api/orders/{number}", params={"token": token})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def approve_if_held(client, number, token):
+    status = order(client, number, token)["status"]
+    if status == "held_for_review":
+        r = client.post(f"/api/admin/orders/{number}/review", headers=ADMIN, json={"decision": "approve"})
+        assert r.status_code == 200, r.text
+        status = r.json()["status"]
+    return status
+
+
+# ----------------------------------------------------------------------------- platform
+def test_health_reports_models_and_listener(client):
+    body = client.get("/api/health").json()
+    assert body["status"] == "ok" and body["database"] is True
+    assert set(body["models"]) == {"delivery_cost", "dynamic_pricing", "fraud", "lead_scoring", "product_segments"}
+    assert body["mpesa_mode"] == "mock"
+
+
+def test_admin_requires_key(client):
+    assert client.get("/api/admin/models").status_code == 401
+    assert client.get("/api/admin/models", headers={"X-Admin-Key": "wrong"}).status_code == 401
+    body = client.get("/api/admin/models", headers=ADMIN).json()
+    assert body["loaded"]["fraud"]["version"].startswith("v")
+
+
+def test_validation_errors_use_envelope(client):
+    r = client.post("/api/checkout/quote", json={"items": [], "fulfilment": {"type": "pickup"}})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "validation_error"
+
+
+# ----------------------------------------------------------------------------- catalogue + search
+@pytest.mark.parametrize("query,expected_sku", [
+    ("stop cork", "VAL-SC12"), ("flextube", "CON-FX30"), ("pvc gum", "ADH-TAN"), ("teflon", "ADH-PTFE"),
+    ("lorenzeti", "WH-LZ-AD"), ("ppr elbow 20mm", "PPR-E20"),
+])
+def test_typo_tolerant_search(client, query, expected_sku):
+    body = client.get("/api/search", params={"q": query}).json()
+    assert body["results"], body
+    assert body["results"][0]["sku"] == expected_sku
+    assert body["results"][0]["price_kes"] > 0 and "message" in body["results"][0]["stock"]
+
+
+def test_search_alias_reports_interpretation_and_breaks_ties_by_popularity(client):
+    body = client.get("/api/search", params={"q": "instant showa"}).json()
+    assert body["interpreted_as"] == "Instant Showers"
+    top = body["results"][0]
+    assert top["category"] == "water-heating" and top["sku"] != "WH-INL"   # popular showers outrank the heater tap
+
+
+def test_search_without_hits_suggests(client):
+    body = client.get("/api/search", params={"q": "xqzv"}).json()
+    assert body["results"] == []
+
+
+def test_storefront_shelves_from_segments(client):
+    body = client.get("/api/storefront", params={"per_shelf": 4}).json()
+    titles = [s["title"] for s in body["shelves"]]
+    assert titles[0] == "Top Trending"
+    assert "Bulk Contractor Deals" in titles and "Essential Repair Items" in titles
+    assert all(len(s["products"]) <= 4 for s in body["shelves"])
+
+
+def test_product_listing_filters_and_pagination(client):
+    body = client.get("/api/products", params={"category": "pipes-fittings", "page_size": 5}).json()
+    assert body["total"] == 15 and len(body["items"]) == 5
+    page3 = client.get("/api/products", params={"category": "pipes-fittings", "page_size": 5, "page": 3}).json()
+    assert len(page3["items"]) == 5
+    assert not {i["id"] for i in body["items"]} & {i["id"] for i in page3["items"]}
+    cheap = client.get("/api/products", params={"max_price": 100, "sort": "price_asc"}).json()["items"]
+    assert cheap and all(i["base_price_kes"] <= 100 for i in cheap)
+
+
+def test_product_detail_has_tiers_stock_and_bundles(client):
+    body = client.get("/api/products/val-sc12").json()
+    assert body["sku"] == "VAL-SC12"
+    assert [t["min_quantity"] for t in body["price_tiers"]] == [1, 10, 25]
+    assert len(body["stock_by_branch"]) == 4
+    assert all(b["message"] for b in body["stock_by_branch"])
+    assert body["frequently_bought_together"]
+
+
+def test_unknown_product_is_404(client):
+    r = client.get("/api/products/does-not-exist")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+
+
+# ----------------------------------------------------------------------------- ML endpoints
+def test_dynamic_pricing_respects_guardrails(client, db, sku):
+    items = [{"product_id": sku[s], "quantity": q} for s, q in
+             [("WH-LZ-AD", 1), ("PPR-P20", 30), ("ADH-PTFE", 2), ("TNK-1000", 1)]]
+    body = client.post("/api/dynamic-pricing", json={"items": items, "customer_kind": "contractor"}).json()
+    assert body["model"]["model_id"]
+    floors = {r["id"]: float(r["min_price_kes"]) for r in db.execute(
+        "SELECT id::text AS id, min_price_kes FROM products").fetchall()}
+    for line in body["lines"]:
+        step = 5 if line["base_price_kes"] < 2000 else 50
+        assert 0.85 * line["base_price_kes"] - step <= line["unit_price_kes"] <= 1.30 * line["base_price_kes"] + step
+        assert line["unit_price_kes"] >= floors[line["product_id"]]
+        assert line["unit_price_kes"] % step == 0
+        assert line["line_total_kes"] == line["unit_price_kes"] * line["quantity"]
+
+
+def test_delivery_quote_scales_with_distance_and_weight(client, db, sku):
+    westlands = db.execute("SELECT id FROM sub_counties WHERE name = 'Westlands'").fetchone()["id"]
+    turkana = db.execute("SELECT id FROM sub_counties WHERE name = 'Turkana Central'").fetchone()["id"]
+    small = client.post("/api/delivery-quote", json={
+        "sub_county_id": westlands, "items": [{"product_id": sku["ADH-SIL"], "quantity": 2}]}).json()
+    heavy = client.post("/api/delivery-quote", json={
+        "sub_county_id": turkana, "items": [{"product_id": sku["TNK-5000"], "quantity": 2}]}).json()
+    assert small["vehicle_class"] == "motorbike" and small["distance_km"] < 20
+    assert small["fee_kes"] >= small["estimated_cost_kes"] and small["fee_kes"] % 10 == 0
+    assert heavy["vehicle_class"] in ("pickup", "lorry")
+    assert heavy["fee_kes"] > 10 * small["fee_kes"] and heavy["eta_hours"] > small["eta_hours"]
+
+
+def test_fundi_bundler_recommends_shower_accessories(client, sku):
+    body = client.get("/api/recommendations", params={"product_ids": sku["WH-LZ-AD"], "limit": 5}).json()
+    recommended = {i["sku"] for i in body["items"] if i["recommendation"]["source"] == "fundi_bundler"}
+    assert recommended & {"ADH-SIL", "ADH-TAN", "CON-FX30", "ADH-PTFE"}
+    assert all(i["sku"] != "WH-LZ-AD" for i in body["items"])
+    assert body["items"][0]["recommendation"]["lift"] > 1
+
+
+def test_recommendations_fallback_for_empty_cart(client):
+    body = client.get("/api/recommendations", params={"limit": 4}).json()
+    assert len(body["items"]) == 4
+    assert all(i["recommendation"]["source"] == "segment_popularity" for i in body["items"])
+
+
+def test_lead_scoring_prioritises_emergencies(client, db):
+    sc = db.execute("SELECT id FROM sub_counties WHERE name = 'Kasarani'").fetchone()["id"]
+    body = client.post("/api/leads", json={
+        "contact_name": "Achieng Otieno", "contact_phone": new_phone(), "sub_county_id": sc,
+        "service_type": "emergency_leak", "description": "Pipe burst in the kitchen, water flooding, urgent",
+        "attachments_count": 2}).json()
+    assert body["predicted_priority"] == "high"
+    assert abs(sum(body["priority_probabilities"].values()) - 1) < 1e-3
+    assert body["whatsapp_url"].startswith("https://wa.me/254")
+    row = db.execute("SELECT predicted_priority::text AS p, priority_score FROM quote_requests WHERE id = %s",
+                     (body["lead_id"],)).fetchone()
+    assert row["p"] == "high" and row["priority_score"] > 0.5
+
+
+def test_event_ingestion(client, db, sku):
+    session = str(uuid.uuid4())
+    r = client.post("/api/events", json={"session_id": session, "events": [
+        {"kind": "page_view"}, {"kind": "search", "search_query": "stop cork"},
+        {"kind": "product_view", "product_id": sku["VAL-SC12"]}]})
+    assert r.status_code == 202 and r.json()["accepted"] == 3
+    assert db.execute("SELECT count(*) AS n FROM user_events WHERE session_id = %s", (session,)).fetchone()["n"] == 3
+
+
+# ----------------------------------------------------------------------------- checkout
+def test_mpesa_checkout_reserves_then_sells_stock(client, db, sku, loyal_customer):
+    items = [(sku["ADH-SIL"], 3), (sku["CON-FX30"], 2)]
+    q = quote(client, items, {"type": "delivery", "sub_county_id": loyal_customer["default_sub_county_id"],
+                              "address_line": "Plot 12, Site B"}, phone=loyal_customer["phone_e164"])
+    assert q["delivery"]["fee_kes"] > 0 and q["total_kes"] == q["subtotal_kes"] + q["delivery_fee_kes"]
+    assert all(line["stock_message"] for line in q["lines"])
+    branch = q["branch_id"]
+    before = stock(db, branch, sku["ADH-SIL"])
+
+    co = checkout(client, q["quote_token"], loyal_customer["phone_e164"], loyal_customer["full_name"])
+    assert co["status"] == "awaiting_payment" and co["payment"]["status"] == "pending"
+    assert co["total_kes"] == q["total_kes"]
+    reserved = stock(db, branch, sku["ADH-SIL"])
+    assert reserved["quantity_reserved"] == before["quantity_reserved"] + 3
+    assert reserved["quantity_on_hand"] == before["quantity_on_hand"]
+
+    outcome = simulate(client, co["payment"]["checkout_request_id"])
+    assert outcome["order_status"] in ("paid", "held_for_review")
+    assert approve_if_held(client, co["order_number"], co["order_token"]) == "paid"
+    after = stock(db, branch, sku["ADH-SIL"])
+    assert after["quantity_on_hand"] == before["quantity_on_hand"] - 3
+    assert after["quantity_reserved"] == before["quantity_reserved"]
+
+    # Daraja retries callbacks: a duplicate must not sell the stock twice.
+    dup = simulate(client, co["payment"]["checkout_request_id"])
+    assert dup.get("duplicate") is True
+    assert stock(db, branch, sku["ADH-SIL"]) == after
+
+    status = order(client, co["order_number"], co["order_token"])
+    assert status["payments"][-1]["status"] == "success" and status["payments"][-1]["receipt"]
+    assert db.execute("SELECT fraud_score FROM orders WHERE order_number = %s",
+                      (co["order_number"],)).fetchone()["fraud_score"] is not None
+
+
+def test_cancelled_prompt_then_retry_succeeds(client, sku, loyal_customer):
+    q = quote(client, [(sku["ADH-PTFE"], 5)], {"type": "pickup", "branch_id": NYM})
+    co = checkout(client, q["quote_token"], loyal_customer["phone_e164"], loyal_customer["full_name"])
+    assert simulate(client, co["payment"]["checkout_request_id"], 1032)["payment_status"] == "cancelled"
+    assert order(client, co["order_number"], co["order_token"])["status"] == "awaiting_payment"
+
+    r = client.post(f"/api/orders/{co['order_number']}/pay", json={"order_token": co["order_token"]})
+    assert r.status_code == 200 and r.json()["status"] == "pending"
+    again = client.post(f"/api/orders/{co['order_number']}/pay", json={"order_token": co["order_token"]})
+    assert again.status_code == 429                      # prompt already in flight
+    simulate(client, r.json()["checkout_request_id"])
+    assert approve_if_held(client, co["order_number"], co["order_token"]) == "paid"
+
+
+def test_stk_push_failure_is_reported_not_raised(client, sku):
+    q = quote(client, [(sku["ADH-PTFE"], 1)], {"type": "pickup", "branch_id": NYM})
+    co = checkout(client, q["quote_token"], "0712000000")     # mock rejects numbers ending in 000
+    assert co["payment"]["status"] == "failed" and co["payment"]["error"]
