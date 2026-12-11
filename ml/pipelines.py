@@ -248,3 +248,182 @@ def train_fraud(df: pd.DataFrame, spec: FeatureSpec) -> TrainResult:
 
 
 def build_lead_pipeline(spec: FeatureSpec, seed: int) -> Pipeline:
+    clf = LogisticRegression(C=1.0, class_weight="balanced", max_iter=5000, random_state=seed)
+    return Pipeline([("prep", make_preprocessor(spec)), ("model", clf)])
+
+
+def train_lead_scoring(df: pd.DataFrame, spec: FeatureSpec) -> TrainResult:
+    if len(df) < 100 or df[spec.target].nunique() < 2:
+        raise ValueError(f"lead_scoring needs >= 100 labelled leads with >= 2 classes, found {len(df)}")
+    train, test, split = _split_with_both_classes(df, spec)
+    pipe = build_lead_pipeline(spec, settings.random_seed)
+    pipe.fit(train[spec.inputs], train[spec.target])
+    pred = pipe.predict(test[spec.inputs])
+    majority = train[spec.target].mode().iloc[0]
+    metrics = {
+        "split": split,
+        "accuracy": accuracy_score(test[spec.target], pred),
+        "macro_f1": f1_score(test[spec.target], pred, average="macro"),
+        "baseline_accuracy_majority": accuracy_score(test[spec.target], np.full(len(test), majority)),
+        "per_class": classification_report(test[spec.target], pred, output_dict=True, zero_division=0),
+        "classes": [str(c) for c in pipe.named_steps["model"].classes_],
+        "train_rows": len(train), "test_rows": len(test),
+    }
+    pipe.fit(df[spec.inputs], df[spec.target])
+    return _finish("lead_scoring", "classification", "LogisticRegression(multinomial, balanced)", pipe, spec,
+                   len(df), metrics)
+
+
+# ----------------------------------------------------------------------------- 3. association rules
+def mine_bundles(baskets: pd.DataFrame, sku_map: dict[str, str]) -> TrainResult:
+    if baskets.empty or len(baskets) < 50:
+        raise ValueError(f"fundi_bundler needs >= 50 multi-item baskets, found {len(baskets)}")
+    min_support = settings.bundler_min_support
+    itemsets = fpgrowth(baskets, min_support=min_support, use_colnames=True, max_len=3)
+    while len(itemsets) < 20 and min_support > 0.002:     # sparse catalogues: relax support adaptively
+        min_support /= 2
+        itemsets = fpgrowth(baskets, min_support=min_support, use_colnames=True, max_len=3)
+
+    kwargs: dict[str, Any] = {"metric": "lift", "min_threshold": settings.bundler_min_lift}
+    if "num_itemsets" in inspect.signature(association_rules).parameters:
+        kwargs["num_itemsets"] = len(baskets)
+    rules = association_rules(itemsets, **kwargs)
+    rules = rules[rules["confidence"] >= settings.bundler_min_confidence]
+    rules = rules.sort_values(["lift", "confidence"], ascending=False).reset_index(drop=True)
+
+    metrics = {
+        "baskets": len(baskets), "items": baskets.shape[1], "min_support_used": min_support,
+        "frequent_itemsets": len(itemsets), "rules": len(rules),
+        "median_lift": float(rules["lift"].median()) if len(rules) else None,
+        "top_rules": [
+            {"if": sorted(r.antecedents), "then": sorted(r.consequents), "support": round(r.support, 4),
+             "confidence": round(r.confidence, 3), "lift": round(r.lift, 2)}
+            for r in rules.head(10).itertuples()
+        ],
+    }
+    version = _version()
+    path = save_artifact("fundi_bundler", version, {"name": "fundi_bundler", "version": version,
+                                                     "rules": rules, "itemsets": itemsets, "metrics": metrics})
+
+    def ids(items: frozenset) -> list[uuid.UUID]:
+        return [uuid.UUID(sku_map[s]) for s in sorted(items)]
+
+    def finite(value: float) -> float | None:
+        return float(value) if math.isfinite(value) else None
+
+    with connect() as conn:
+        model_id = register_model(conn, name="fundi_bundler", task="association", version=version,
+                                  algorithm="FP-Growth (mlxtend)", artifact_path=path,
+                                  feature_names=sorted(baskets.columns.tolist()),
+                                  hyperparameters={"min_support": min_support, "max_len": 3,
+                                                   "min_confidence": settings.bundler_min_confidence,
+                                                   "min_lift": settings.bundler_min_lift},
+                                  metrics=metrics, training_rows=len(baskets))
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO association_rules (model_id, antecedents, consequents, support, confidence, lift,
+                                                  leverage, conviction)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                [(model_id, ids(r.antecedents), ids(r.consequents), float(r.support), float(r.confidence),
+                  float(r.lift), finite(r.leverage), finite(r.conviction)) for r in rules.itertuples()])
+    return TrainResult("fundi_bundler", model_id, "FP-Growth", len(baskets), metrics, path)
+
+
+# ----------------------------------------------------------------------------- 4. clustering
+SEGMENT_LABELS = ("Bulk Contractor Deals", "Essential Repair Items", "Top Trending", "Big-Ticket Upgrades",
+                  "Seasonal Picks", "Steady Sellers")
+TRENDING_SHARE = 0.2   # top fifth of products by growth + velocity get the "Top Trending" badge
+
+
+def label_segments(profile: pd.DataFrame) -> dict[int, str]:
+    """Map K-Means clusters to storefront shelves by each cluster's defining trait (standardised centroids)."""
+    z = (profile - profile.mean()) / profile.std(ddof=0).replace(0, 1)
+    remaining = list(profile.index)
+    labels: dict[int, str] = {}
+
+    def take(score: pd.Series, label: str) -> None:
+        best = int(score.loc[remaining].idxmax())
+        labels[best] = label
+        remaining.remove(best)
+
+    take(z["log_units_per_line"], "Bulk Contractor Deals")                       # bought by the dozen
+    take(z["view_to_purchase_ratio"] + z["cart_rate"] - z["log_base_price"],     # cheap, bought on sight
+         "Essential Repair Items")
+    for cluster in list(remaining):
+        if z.loc[cluster, "trend_90d"] > 0.5 and z.loc[cluster, "log_velocity_90d"] > 0:
+            labels[cluster] = "Top Trending"
+        elif z.loc[cluster, "log_base_price"] > 0.5:
+            labels[cluster] = "Big-Ticket Upgrades"
+        elif z.loc[cluster, "seasonality_cv"] > 0.5:
+            labels[cluster] = "Seasonal Picks"
+        else:
+            labels[cluster] = "Steady Sellers"
+    return labels
+
+
+def trending_scores(X: pd.DataFrame) -> pd.Series:
+    """Per-product momentum score (z-scored 90-day growth + sales velocity) for the Top Trending rail."""
+    def z(col: str) -> pd.Series:
+        s = X[col]
+        return (s - s.mean()) / (s.std(ddof=0) or 1.0)
+    return z("trend_90d") + z("log_velocity_90d")
+
+
+def cluster_products(df: pd.DataFrame, spec: FeatureSpec) -> TrainResult:
+    n = len(df)
+    if n < 8:
+        raise ValueError(f"product_segments needs >= 8 products, found {n}")
+    X = df[spec.numeric].fillna(0.0)
+    scores: dict[int, float] = {}
+    for k in range(3, min(8, n - 1)):
+        pipe = Pipeline([("scale", StandardScaler()),
+                         ("model", KMeans(n_clusters=k, n_init=20, random_state=settings.random_seed))])
+        labels = pipe.fit_predict(X)
+        scores[k] = float(silhouette_score(pipe.named_steps["scale"].transform(X), labels))
+    best_k = max(scores, key=scores.get)
+    pipe = Pipeline([("scale", StandardScaler()),
+                     ("model", KMeans(n_clusters=best_k, n_init=20, random_state=settings.random_seed))])
+    cluster_ids = pipe.fit_predict(X)
+    distances = pipe.transform(X)[np.arange(n), cluster_ids]
+
+    profile = X.assign(cluster=cluster_ids).groupby("cluster").mean()
+    mapping = label_segments(profile)
+    trend = trending_scores(X)
+    is_trending = trend >= trend.quantile(1 - TRENDING_SHARE)
+    df = df.assign(cluster_id=cluster_ids, segment_label=[mapping[c] for c in cluster_ids],
+                   centroid_distance=distances, trend_score=trend.to_numpy(), is_trending=is_trending.to_numpy())
+
+    metrics = {
+        "trending_now": df.loc[df["is_trending"]].sort_values("trend_score", ascending=False)["sku"].tolist(),
+        "k": best_k, "silhouette_by_k": scores, "silhouette": scores[best_k],
+        "inertia": float(pipe.named_steps["model"].inertia_),
+        "segments": {mapping[c]: sorted(df.loc[df["cluster_id"] == c, "sku"].tolist()) for c in sorted(mapping)},
+        "cluster_profiles": {f"{c}:{mapping[c]}": {k: round(float(v), 4) for k, v in row.items()}
+                             for c, row in profile.iterrows()},
+    }
+    version = _version()
+    path = save_artifact("product_segments", version, {"name": "product_segments", "version": version,
+                                                        "pipeline": pipe, "spec": spec, "labels": mapping,
+                                                        "metrics": metrics})
+    with connect() as conn:
+        model_id = register_model(conn, name="product_segments", task="clustering", version=version,
+                                  algorithm="StandardScaler + KMeans", artifact_path=path,
+                                  feature_names=spec.numeric, hyperparameters={"n_clusters": best_k, "n_init": 20},
+                                  metrics=metrics, training_rows=n)
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO product_segments (product_id, model_id, cluster_id, segment_label, centroid_distance,
+                                                 features)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                [(uuid.UUID(r.product_id), model_id, int(r.cluster_id), r.segment_label, float(r.centroid_distance),
+                  json.dumps({**{f: round(float(getattr(r, f)), 5) for f in spec.numeric},
+                              "trend_score": round(float(r.trend_score), 4), "is_trending": bool(r.is_trending)}))
+                 for r in df.itertuples()])
+    return TrainResult("product_segments", model_id, "KMeans", n, metrics, path)
+
+
+# ----------------------------------------------------------------------------- inference helper (used by Phase 2)
+def load_active_artifact(name: str) -> dict[str, Any]:
+    directory = settings.artifact_dir / name
+    version = (directory / "LATEST").read_text(encoding="utf-8").strip()
+    return joblib.load(directory / f"{version}.joblib")
