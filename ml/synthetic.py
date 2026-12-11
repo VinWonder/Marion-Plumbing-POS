@@ -748,3 +748,144 @@ class Generator:
                                          "is_default", "created_at"], address_rows)
         counts["orders"] = copy_rows(
             conn, "orders", ["id", "customer_id", "fulfillment_branch_id", "delivery_address_id",
+                             "delivery_sub_county_id", "channel", "status", "subtotal_kes", "delivery_fee_kes",
+                             "discount_kes", "total_weight_kg", "client_ip", "ip_geo_lat", "ip_geo_lng",
+                             "device_fingerprint", "whatsapp_payload", "placed_at", "paid_at", "updated_at"],
+            order_rows)
+        counts["order_items"] = copy_rows(conn, "order_items", ["order_id", "line_no", "product_id", "quantity",
+                                                                "base_price_kes", "unit_price_kes"], item_rows)
+        counts["payments"] = copy_rows(
+            conn, "payments", ["id", "order_id", "method", "status", "amount_kes", "payer_phone_e164",
+                               "merchant_request_id", "checkout_request_id", "mpesa_receipt_number", "result_code",
+                               "result_desc", "initiated_at", "completed_at"], pay_rows)
+        counts["deliveries"] = copy_rows(
+            conn, "deliveries", ["id", "order_id", "origin_branch_id", "destination_sub_county_id", "distance_km",
+                                 "package_weight_kg", "package_volume_cm3", "fuel_index_id", "vehicle_class",
+                                 "quoted_fee_kes", "actual_cost_kes", "dispatched_at", "delivered_at"], delivery_rows)
+        counts["returns"] = copy_rows(conn, "returns", ["order_id", "product_id", "quantity", "reason", "refund_kes",
+                                                        "created_at"], return_rows)
+        counts["fraud_labels"] = copy_rows(conn, "fraud_labels", ["order_id", "is_fraud", "source", "notes",
+                                                                  "labeled_at"], label_rows)
+
+    # ------------------------------------------------------------------ leads
+    def _leads(self, conn, counts: dict[str, int]) -> None:
+        types = list(LEAD_TEMPLATES)
+        type_w = [1.6, 1.0, 0.9, 0.5, 0.8, 1.1, 0.7, 0.4]
+        regular = [c for c in self.customers if not c.get("fraud_only")]
+        rows = []
+        for _ in range(self.n_leads):
+            stype = self.choice_weighted(types, type_w)
+            cust = regular[int(self.rng.integers(0, len(regular)))] if self.rng.random() < 0.5 else None
+            sc = cust["sc"] if cust else self.choice_weighted(self.sub_counties,
+                                                               [s["demand"] for s in self.sub_counties])
+            created = self.start + timedelta(days=float(self.rng.uniform(0, self.days - 0.1)))
+            if cust is not None and cust["created_at"] > created:
+                created = cust["created_at"] + timedelta(hours=float(self.rng.uniform(1, 72)))
+                if created >= self.end:
+                    created = self.end - timedelta(hours=1)
+            text = str(self.rng.choice(LEAD_TEMPLATES[stype])).format(
+                room=self.rng.choice(["kitchen", "bathroom", "ceiling", "compound"]),
+                place=sc["name"], building=self.rng.choice(["apartment block", "maisonette", "school", "hotel"]),
+                n=int(self.rng.integers(2, 40)), depth=int(self.rng.integers(60, 250)))
+            urgent_p = 0.65 if stype in ("emergency_leak", "drainage_unblock") else 0.12
+            urgent = self.rng.random() < urgent_p
+            if urgent:
+                text += ", " + str(self.rng.choice(URGENCY_PHRASES))
+            budget = (round(float(self.rng.lognormal(math.log(LEAD_BUDGET_MEDIAN[stype]), 0.7)), -2)
+                      if self.rng.random() < 0.8 else None)
+            attachments = int(self.rng.choice([0, 1, 2, 3], p=[0.55, 0.25, 0.12, 0.08]))
+            channel = self.choice_weighted(["web", "whatsapp", "phone"], [0.45, 0.45, 0.10])
+            score = (LEAD_BASE_PRIORITY[stype] + 0.9 * urgent + 0.5 * (budget is not None and budget > 250_000)
+                     + 0.3 * (budget is not None and budget > 1_000_000) + 0.25 * (attachments > 0)
+                     + 0.4 * (cust is not None and cust["kind"] in ("contractor", "corporate"))
+                     + float(self.rng.normal(0, 0.45)))
+            priority = "high" if score > 1.6 else "medium" if score > 0.8 else "low"
+            response_h = {"high": 0.5, "medium": 4, "low": 20}[priority] * float(self.rng.uniform(0.3, 2.0))
+            first_response = created + timedelta(hours=response_h)
+            status = self.choice_weighted(["contacted", "quoted", "won", "lost"], [0.2, 0.3, 0.3, 0.2])
+            rows.append((self.uid(), cust["id"] if cust else None, cust["name"] if cust else
+                         f"{self.rng.choice(FIRST_NAMES)} {self.rng.choice(LAST_NAMES)}",
+                         cust["phone"] if cust else self.phone(), sc["id"], stype, text, budget, channel,
+                         attachments, priority, status, created, first_response if first_response < self.end else None))
+        counts["quote_requests"] = copy_rows(
+            conn, "quote_requests", ["id", "customer_id", "contact_name", "contact_phone_e164", "sub_county_id",
+                                     "service_type", "description", "estimated_budget_kes", "channel",
+                                     "attachments_count", "priority", "status", "created_at", "first_response_at"],
+            rows)
+
+    # ------------------------------------------------------------------ clickstream
+    def _events(self, conn, counts: dict[str, int]) -> None:
+        rows = []
+        purchases = np.zeros(len(self.products))
+        for order in self.order_log:
+            if order["channel"] in ("pos", "phone"):
+                continue
+            session = self.uid()
+            cust = order["customer"]
+            ts = order["ts"]
+            base = dict(session=session, customer=cust["id"], ip_lat=round(order["ip_lat"], 5),
+                        ip_lng=round(order["ip_lng"], 5))
+            for p_idx, qty, _price in order["lines"]:
+                purchases[p_idx] += 1
+                pid = self.products[p_idx]["id"]
+                for _ in range(int(self.rng.integers(1, 4))):
+                    rows.append(self._event(base, pid, "product_view", ts - timedelta(
+                        minutes=float(self.rng.uniform(5, 4000)))))
+                rows.append(self._event(base, pid, "add_to_cart", ts - timedelta(minutes=float(self.rng.uniform(1, 5)))))
+                rows.append(self._event(base, pid, "purchase", ts, {"qty": qty}))
+            final_kind = "whatsapp_export" if order["channel"] == "whatsapp" else "checkout_start"
+            rows.append(self._event(base, None, final_kind, ts - timedelta(seconds=30)))
+
+        # Non-converting browsing: products differ in browse appeal (drives view-to-purchase ratio).
+        for p_idx, prod in enumerate(self.products):
+            n_views = int(purchases[p_idx] * prod["spec"].appeal * float(self.rng.uniform(1.5, 3.0))) + 20
+            for _ in range(n_views):
+                ts = self.start + timedelta(seconds=float(self.rng.uniform(0, self.days * 86400 - 1)))
+                customer = None
+                if self.rng.random() < 0.3:
+                    customer = self.customers[int(self.rng.integers(0, self.n_customers))]
+                    if customer["created_at"] > ts:
+                        customer = None
+                sc = self.choice_weighted(self.sub_counties, [s["demand"] for s in self.sub_counties])
+                base = dict(session=self.uid(), customer=customer["id"] if customer else None,
+                            ip_lat=round(sc["lat"], 5), ip_lng=round(sc["lng"], 5))
+                rows.append(self._event(base, prod["id"], "product_view", ts))
+                if self.rng.random() < 0.06:
+                    rows.append(self._event(base, prod["id"], "stock_alert_view", ts + timedelta(seconds=20)))
+
+        queries = [a[0] for a in ALIASES] + [p.name.lower() for p in PRODUCTS[:20]] + ["ppr 20mm", "pvc 4 inch"]
+        for _ in range(max(2000, self.n_orders // 2)):
+            ts = self.start + timedelta(seconds=float(self.rng.uniform(0, self.days * 86400 - 1)))
+            sc = self.choice_weighted(self.sub_counties, [s["demand"] for s in self.sub_counties])
+            base = dict(session=self.uid(), customer=None, ip_lat=round(sc["lat"], 5), ip_lng=round(sc["lng"], 5))
+            rows.append(self._event(base, None, "search", ts, query=str(self.rng.choice(queries))))
+        rows = [r for r in rows if r[-1] >= self.start - timedelta(days=5)]
+        counts["user_events"] = copy_rows(
+            conn, "user_events", ["session_id", "customer_id", "product_id", "kind", "search_query", "ip_address",
+                                  "geo_lat", "geo_lng", "user_agent", "properties", "occurred_at"], rows)
+
+    def _event(self, base: dict[str, Any], product_id: uuid.UUID | None, kind: str, ts: datetime,
+               props: dict[str, Any] | None = None, query: str | None = None) -> tuple:
+        agent = "Mozilla/5.0 (Linux; Android 14) Chrome/130.0 Mobile" if self.rng.random() < 0.78 else \
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0"
+        return (base["session"], base["customer"], product_id, kind, query, self.ip(False), base["ip_lat"],
+                base["ip_lng"], agent, json.dumps(props or {}), ts)
+
+    # ------------------------------------------------------------------ current inventory
+    def _inventory(self, conn, counts: dict[str, int]) -> None:
+        rows = []
+        last_week = min(self.days // 7, self.n_weeks - 1)
+        for b_idx, branch in enumerate(self.branches):
+            for p_idx, prod in enumerate(self.products):
+                on_hand = int(self.stock[b_idx, p_idx, last_week])
+                if branch["code"] == "NYM" and self.rng.random() < 0.15:
+                    on_hand = int(self.rng.integers(1, 6))   # drives "Only 3 left at Nyamakima" banners
+                reorder = {"pipe": 30, "fitting": 80, "consumable": 40, "unit": 6, "bulky": 3}[prod["spec"].qty_class]
+                rows.append((branch["id"], prod["id"], on_hand, 0, reorder))
+        counts["inventory"] = copy_rows(conn, "inventory", ["branch_id", "product_id", "quantity_on_hand",
+                                                            "quantity_reserved", "reorder_level"], rows)
+
+
+def generate(n_orders: int = 9000, n_customers: int = 1600, n_leads: int = 1500, days: int = 540,
+             seed: int = 42) -> dict[str, int]:
+    return Generator(n_orders=n_orders, n_customers=n_customers, n_leads=n_leads, days=days, seed=seed).run()
