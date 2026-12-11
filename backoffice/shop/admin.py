@@ -748,3 +748,253 @@ class CustomerAdmin(admin.ModelAdmin):
             n_orders=Count("orders"),
             has_account=Exists(CustomerCredential.objects.filter(customer=OuterRef("pk"))))
 
+    def get_fieldsets(self, request, obj=None):
+        main = ["phone_e164", "full_name", "email", "kind", "kra_pin", "default_sub_county", "marketing_opt_in"]
+        if obj is None:
+            return [(None, {"fields": main})]
+        return [(None, {"fields": main}), ("Online account", {"fields": ["account_info"]}),
+                ("Recent orders", {"fields": ["recent_orders", "created_at"]})]
+
+    def get_readonly_fields(self, request, obj=None):
+        return self.readonly_fields + (["phone_e164"] if obj else [])
+
+    @admin.display(ordering="phone_e164", description="phone")
+    def phone(self, obj):
+        return "0" + obj.phone_e164[-9:]
+
+    @admin.display(ordering="has_account", description="account", boolean=True)
+    def account(self, obj):
+        return obj.has_account
+
+    @admin.display(ordering="n_orders", description="orders")
+    def order_count(self, obj):
+        return obj.n_orders
+
+    @admin.display(description="online account")
+    def account_info(self, obj):
+        cred = CustomerCredential.objects.filter(customer=obj).first()
+        if not cred:
+            return "No online account. They can create one on the shop with this phone number."
+        last = timezone.localtime(cred.last_login_at).strftime("%d %b %Y %H:%M") if cred.last_login_at else "never"
+        locked = ""
+        if cred.locked_until and cred.locked_until > timezone.now():
+            locked = format_html(' · {}', badge("Locked after wrong passwords", "warn"))
+        return format_html("Created {} · last sign-in {}{}", timezone.localtime(cred.created_at).strftime("%d %b %Y"),
+                           last, locked)
+
+    @admin.display(description="orders")
+    def recent_orders(self, obj):
+        orders = obj.orders.select_related("fulfillment_branch").order_by("-placed_at")[:10]
+        if not orders:
+            return "No orders yet."
+        body = format_html_join("", '<tr><td><a href="{}">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>',
+                                ((reverse("admin:shop_order_change", args=[o.pk]), o.order_number,
+                                  timezone.localtime(o.placed_at).strftime("%d %b %Y"), kes(o.total_kes),
+                                  badge(o.get_status_display(), STATUS_TONE.get(o.status, ""))) for o in orders))
+        more = reverse("admin:shop_order_changelist") + "?" + urlencode({"q": obj.phone_e164})
+        return format_html("""<table class="mb-table"><tbody>{}</tbody></table><p><a href="{}">All orders from this customer</a></p>""",
+                           body, more)
+
+    def save_model(self, request, obj, form, change):
+        obj.email = obj.email or None
+        if change:
+            obj.save(update_fields=["full_name", "email", "kind", "kra_pin", "default_sub_county", "marketing_opt_in",
+                                    "updated_at"])
+        else:
+            super().save_model(request, obj, form, change)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def _set_kind(self, request, qs, kind, label):
+        n = qs.update(kind=kind)
+        self.message_user(request, f"{n} customer(s) now on {label} prices.", messages.SUCCESS)
+
+    @admin.action(description="Set price tier: Retail", permissions=["change"])
+    def make_retail(self, request, qs):
+        self._set_kind(request, qs, "retail", "retail")
+
+    @admin.action(description="Set price tier: Fundi (trade)", permissions=["change"])
+    def make_fundi(self, request, qs):
+        self._set_kind(request, qs, "fundi", "fundi")
+
+    @admin.action(description="Set price tier: Contractor (trade)", permissions=["change"])
+    def make_contractor(self, request, qs):
+        self._set_kind(request, qs, "contractor", "contractor")
+
+    def get_urls(self):
+        return [path("<path:object_id>/reset-password/", self.admin_site.admin_view(self.reset_password),
+                     name="shop_customer_reset_password")] + super().get_urls()
+
+    def reset_password(self, request, object_id):
+        if request.method != "POST" or not request.user.has_perm("shop.reset_customer_password"):
+            raise PermissionDenied
+        customer = get_object_or_404(Customer, pk=object_id)
+        try:
+            res = services.reset_customer_password(customer.phone_e164)
+            self.message_user(request, format_html(
+                "Temporary password for {}: <code class=\"mb-code\">{}</code>. Send it to them on WhatsApp and ask them to "
+                "change it under Account › Password &amp; sign out. It is not shown again.",
+                customer.full_name, res["temporary_password"]), messages.WARNING)
+        except Exception as exc:
+            self.message_user(request, services.api_error_message(exc), messages.ERROR)
+        return HttpResponseRedirect(reverse("admin:shop_customer_change", args=[customer.pk]))
+
+    def render_change_form(self, request, context, *args, **kwargs):
+        obj = context.get("original")
+        context["can_reset_password"] = bool(
+            obj and request.user.has_perm("shop.reset_customer_password")
+            and CustomerCredential.objects.filter(customer=obj).exists())
+        return super().render_change_form(request, context, *args, **kwargs)
+
+
+# ----------------------------------------------------------------------------- plumber requests
+@admin.register(QuoteRequest)
+class QuoteRequestAdmin(admin.ModelAdmin):
+    list_display = ["created_at", "contact_name", "phone", "service_type", "sub_county", "suggested", "priority", "status"]
+    list_editable = ["priority", "status"]
+    list_filter = ["status", "service_type", "priority", "predicted_priority"]
+    search_fields = ["contact_name", "contact_phone_e164", "description"]
+    date_hierarchy = "created_at"
+    fields = ["status", "priority", "suggested", "contact", "sub_county", "service_type", "description",
+              "estimated_budget_kes", "channel", "created_at", "first_response_at"]
+    readonly_fields = ["suggested", "contact", "sub_county", "service_type", "description", "estimated_budget_kes",
+                       "channel", "created_at", "first_response_at"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("sub_county")
+
+    @admin.display(ordering="contact_phone_e164", description="phone")
+    def phone(self, obj):
+        return "0" + obj.contact_phone_e164[-9:]
+
+    @admin.display(description="contact")
+    def contact(self, obj):
+        wa = "254" + obj.contact_phone_e164[-9:]
+        return format_html('{} · 0{} · <a href="https://wa.me/{}" target="_blank" rel="noopener">WhatsApp</a>',
+                           obj.contact_name, obj.contact_phone_e164[-9:], wa)
+
+    @admin.display(ordering="predicted_priority", description="suggested")
+    def suggested(self, obj):
+        if not obj.predicted_priority:
+            return "-"
+        tone = {"high": "bad", "medium": "warn", "low": "ok"}[obj.predicted_priority]
+        score = f" ({float(obj.priority_score):.0%})" if obj.priority_score is not None else ""
+        return badge(obj.get_predicted_priority_display() + score, tone)
+
+    def save_model(self, request, obj, form, change):
+        if obj.status != "new" and not obj.first_response_at:
+            obj.first_response_at = timezone.now()
+        obj.save(update_fields=["status", "priority", "first_response_at"])
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+# ----------------------------------------------------------------------------- branches + staff
+BRANCH_CODE_RE = re.compile(r"^[A-Z]{2,6}$")
+KENYA_LAT, KENYA_LNG = (-4.8, 5.1), (33.9, 42.0)
+
+
+class BranchForm(forms.ModelForm):
+    code = forms.CharField(max_length=6, help_text="2 to 6 capital letters, e.g. THK for Thika. Can't be changed later.")
+    sub_county = forms.ModelChoiceField(SubCounty.objects.select_related("county"), label="Area",
+                                        help_text="Used for delivery pricing and to find the nearest branch")
+    lat = forms.FloatField(label="Latitude", help_text="From Google Maps: right-click the shop, copy the first number")
+    lng = forms.FloatField(label="Longitude", help_text="The second number, e.g. 36.82")
+    copy_levels_from = forms.ModelChoiceField(
+        Branch.objects.filter(is_active=True), required=False, label="Copy reorder levels from",
+        help_text="Optional. Start this branch with the same low-stock warnings as an existing branch.")
+
+    class Meta:
+        model = Branch
+        fields = ["code", "name", "sub_county", "street_address", "whatsapp_e164", "lat", "lng", "is_active"]
+
+    def clean_code(self):
+        if self.instance.pk:
+            return self.instance.code
+        code = self.cleaned_data["code"].strip().upper()
+        if not BRANCH_CODE_RE.match(code):
+            raise ValidationError("Use 2 to 6 letters, e.g. THK")
+        if Branch.objects.filter(code=code).exists():
+            raise ValidationError("Another branch already uses this code.")
+        return code
+
+    def clean_name(self):
+        name = self.cleaned_data["name"].strip()
+        if Branch.objects.filter(name__iexact=name).exclude(pk=self.instance.pk).exists():
+            raise ValidationError("Another branch already has this name.")
+        return name
+
+    def clean_whatsapp_e164(self):
+        value = re.sub(r"[\s\-()]", "", self.cleaned_data["whatsapp_e164"])
+        if re.match(r"^0[17]\d{8}$", value):
+            value = "+254" + value[1:]
+        elif re.match(r"^254[17]\d{8}$", value):
+            value = "+" + value
+        if not re.match(r"^\+254[17]\d{8}$", value):
+            raise ValidationError("Use a Kenyan mobile number, e.g. 0712 345 678")
+        return value
+
+    def clean_lat(self):
+        lat = self.cleaned_data["lat"]
+        if not KENYA_LAT[0] <= lat <= KENYA_LAT[1]:
+            raise ValidationError("That latitude is outside Kenya (Nairobi is about -1.28).")
+        return lat
+
+    def clean_lng(self):
+        lng = self.cleaned_data["lng"]
+        if not KENYA_LNG[0] <= lng <= KENYA_LNG[1]:
+            raise ValidationError("That longitude is outside Kenya (Nairobi is about 36.82).")
+        return lng
+
+    def clean(self):
+        data = super().clean()
+        inst = self.instance
+        if inst.pk and inst.is_active and data.get("is_active") is False:
+            if inst.code == services.default_branch_code():
+                raise ValidationError("This is the shop's main branch (used when a customer hasn't picked one), "
+                                      "so it can't be closed. Change DEFAULT_BRANCH_CODE first.")
+            work = services.branch_open_work(inst.pk)
+            if work["open_orders"]:
+                raise ValidationError(f"This branch still has {work['open_orders']} open order(s). "
+                                      "Finish or cancel them before closing it.")
+        return data
+
+
+@admin.register(Branch)
+class BranchAdmin(admin.ModelAdmin):
+    form = BranchForm
+    list_display = ["name", "code", "sub_county", "street_address", "whatsapp_e164", "is_active"]
+    list_filter = ["is_active"]
+    search_fields = ["name", "code", "street_address"]
+
+    def get_fields(self, request, obj=None):
+        fields = ["code", "name", "sub_county", "street_address", "whatsapp_e164", "lat", "lng", "is_active"]
+        return fields + ["copy_levels_from"] if obj is None else fields
+
+    def get_readonly_fields(self, request, obj=None):
+        return ["code"] if obj else []
+
+    def has_delete_permission(self, request, obj=None):
+        return False                                     # orders and stock history point at branches: close instead
+
+    def save_model(self, request, obj, form, change):
+        work = services.branch_open_work(obj.pk) if change and not obj.is_active else None
+        with transaction.atomic():
+            if change:
+                obj.save(update_fields=["name", "sub_county", "street_address", "whatsapp_e164", "lat", "lng",
+                                        "is_active"])
+            else:
+                obj.save()
+            created = services.setup_branch_stock(obj.pk, getattr(form.cleaned_data.get("copy_levels_from"), "pk", None)) \
+                if obj.is_active else 0
+        if not change:
+            self.message_user(request, f"{obj.name} is open with {created} products at 0 stock. "
+                                       "Record deliveries under Adjust stock, and assign staff under Users.",
+                              messages.SUCCESS)
+        elif created:
+            self.message_user(request, f"Added {created} missing stock row(s) for {obj.name}.", messages.INFO)
