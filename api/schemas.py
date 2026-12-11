@@ -248,3 +248,72 @@ CLIENT_EVENT_KINDS = ("page_view", "product_view", "search", "add_to_cart", "rem
 class ClientEvent(Strict):
     kind: Literal["page_view", "product_view", "search", "add_to_cart", "remove_from_cart", "checkout_start",
                   "whatsapp_export", "stock_alert_view"]
+    product_id: UUID | None = None
+    search_query: str | None = Field(default=None, max_length=120)
+    properties: dict[str, Any] = Field(default_factory=dict)
+    occurred_at: datetime | None = None
+
+
+class EventBatch(Strict):
+    session_id: UUID
+    customer_phone: str | None = None
+    events: list[ClientEvent] = Field(min_length=1, max_length=50)
+
+    @field_validator("customer_phone")
+    @classmethod
+    def _phone(cls, v: str | None) -> str | None:
+        return normalize_phone(v) if v else None
+
+
+class ReviewDecision(Strict):
+    decision: Literal["approve", "reject"]
+    notes: str | None = Field(default=None, max_length=500)
+
+
+# ----------------------------------------------------------------------------- customer accounts
+EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+
+
+class _PhoneField(Strict):
+    phone: str
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, v: str) -> str:
+        return normalize_phone(v)
+
+
+class RegisterRequest(_PhoneField):
+    full_name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+    email: str | None = Field(default=None, max_length=254, pattern=EMAIL_PATTERN)
+    # Proof for a number that already has guest orders: one of its order numbers.
+    claim_order_number: str | None = Field(default=None, max_length=20)
+    marketing_opt_in: bool = False
+
+
+class LoginRequest(_PhoneField):
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ProfileUpdate(Strict):
+    full_name: str = Field(min_length=2, max_length=120)
+    email: str | None = Field(default=None, max_length=254, pattern=EMAIL_PATTERN)
+    default_sub_county_id: int | None = None
+    marketing_opt_in: bool = False
+
+
+class PasswordChange(Strict):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+# ----------------------------------------------------------------------------- reviews + stock alerts
+class ReviewRequest(Strict):
+    rating: int = Field(ge=1, le=5)
+    title: str | None = Field(default=None, max_length=80)
+    body: str | None = Field(default=None, max_length=1500)
+
+
+class StockAlertRequest(_PhoneField):
+    branch_id: int | None = None
