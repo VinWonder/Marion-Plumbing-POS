@@ -1,0 +1,33 @@
+{% extends "admin/index.html" %}
+{% block content %}
+<div id="content-main">
+{% if counts %}
+<section class="mb-today">
+  <h2>{% if branch %}{{ branch.name }}{% else %}All branches{% endif %}: needs attention</h2>
+  <div class="mb-cards">
+    <a class="mb-card {% if counts.review %}warn{% endif %}" href="{% url 'admin:shop_order_changelist' %}?status__exact=held_for_review">
+      <strong>{{ counts.review }}</strong><span>Held for fraud review</span></a>
+    <a class="mb-card {% if counts.to_fulfil %}ok{% endif %}" href="{% url 'admin:shop_order_changelist' %}?status__in=paid,processing">
+      <strong>{{ counts.to_fulfil }}</strong><span>Paid, to pack or send</span></a>
+    <a class="mb-card" href="{% url 'admin:shop_order_changelist' %}?status__exact=dispatched">
+      <strong>{{ counts.on_the_way }}</strong><span>On the way</span></a>
+    <a class="mb-card" href="{% url 'admin:shop_order_changelist' %}?status__exact=awaiting_payment">
+      <strong>{{ counts.awaiting_payment }}</strong><span>Waiting for payment</span></a>
+    <a class="mb-card {% if counts.out_of_stock %}bad{% endif %}" href="{% url 'admin:shop_stocklevel_changelist' %}?state__exact=out_of_stock&product_on_sale__exact=1">
+      <strong>{{ counts.out_of_stock }}</strong><span>Out of stock</span></a>
+    <a class="mb-card {% if counts.low_stock %}warn{% endif %}" href="{% url 'admin:shop_stocklevel_changelist' %}?state__exact=low_stock&product_on_sale__exact=1">
+      <strong>{{ counts.low_stock }}</strong><span>Running low</span></a>
+    <a class="mb-card {% if counts.new_leads %}ok{% endif %}" href="{% url 'admin:shop_quoterequest_changelist' %}?status__exact=new">
+      <strong>{{ counts.new_leads }}</strong><span>New plumber requests</span></a>
+    <a class="mb-card {% if counts.alerts_ready %}ok{% endif %}" href="{% url 'admin:shop_stockalert_changelist' %}?ready=yes">
+      <strong>{{ counts.alerts_ready }}</strong><span>Back in stock: customers to tell</span></a>
+    <a class="mb-card" href="{% url 'admin:shop_flashsale_changelist' %}?when=live">
+      <strong>{{ counts.live_flash }}</strong><span>Flash sales running</span></a>
+    <a class="mb-card" href="{% url 'admin:shop_order_changelist' %}">
+      <strong>{{ counts.today }}</strong><span>Orders today</span></a>
+  </div>
+</section>
+{% endif %}
+{% include "admin/app_list.html" with app_list=app_list show_changelinks=True %}
+</div>
+{% endblock %}
