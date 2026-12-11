@@ -498,3 +498,153 @@ async function renderSegments(main, signal) {
           <td class="num">${num(r.features.trend_score, 2)}</td><td class="num">${viz.pct(r.features.view_to_purchase_ratio, 1)}</td>
           <td class="num">${num(r.centroid_distance, 2)}</td></tr>`)}
       </tbody></table></div><p class="muted small mt-2 mb-0">${list.length} of ${rows.length} products</p>`);
+    productsHost.querySelector("#segQ").addEventListener("input", debounce((e) => {
+      S.segmentQuery = e.target.value.trim(); drawProducts();
+      const input = productsHost.querySelector("#segQ"); input.focus(); input.setSelectionRange(input.value.length, input.value.length);
+    }, 200));
+  };
+  productsHost.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-seg]");
+    if (b) { S.segment = b.dataset.seg; drawProducts(); }
+  });
+  drawProducts();
+}
+
+// ------------------------------------------------------------------- fraud review queue
+function updateReviewCount(n) {
+  const badge = document.getElementById("reviewCount");
+  badge.hidden = !n;
+  badge.textContent = n > 99 ? "99+" : String(n);
+}
+
+const SIGNAL_LABELS = {
+  is_new_account: "New account", ip_far_from_destination: "IP far from delivery", payer_mismatch: "Different payer",
+  failed_attempts: "Failed payments", phone_attempts_24h: "Attempts 24 h", device_customers: "Accounts on device",
+  is_night: "Night order", amount_vs_history: "Amount vs history",
+};
+
+function signalChips(signals) {
+  return Object.entries(signals || {}).filter(([, v]) => v !== null && v !== 0 && v !== false).map(([k, v]) => {
+    const flag = v === true || v === 1;
+    return html`<span class="signal">${SIGNAL_LABELS[k] || human(k)}${flag ? "" : html`<strong>${typeof v === "number" ? num(v, v % 1 ? 2 : 0) : v}</strong>`}</span>`;
+  });
+}
+
+async function renderReview(main, signal) {
+  mount(main, html`<div class="ops-section-head"><div><h2>Orders held by the fraud gate</h2>
+      <p class="muted mb-0">Approving releases the order to fulfilment; rejecting cancels it and returns stock. Both write a fraud label for the next training run.</p></div>
+      <button class="btn-icon" data-refresh title="Refresh"><i class="bi bi-arrow-clockwise"></i></button></div>
+    <div id="queue">${Array.from({ length: 3 }, () => html`<div class="review-card panel"><div class="sk" style="height:110px"></div></div>`)}</div>`);
+  const rows = await S.admin.reviewQueue({ signal });
+  updateReviewCount(rows.length);
+  const queue = document.getElementById("queue");
+  if (!rows.length) {
+    mount(queue, html`<div class="ops-empty panel"><i class="bi bi-shield-check"></i><p class="mb-0">Nothing is waiting for review.</p></div>`);
+    return;
+  }
+  mount(queue, rows.map((o) => html`<article class="review-card panel" data-order="${o.order_number}">
+    <div class="review-main">
+      <div class="review-id"><strong>${o.order_number}</strong><span class="muted">${o.full_name} · ${maskPhone(o.phone_e164)}</span>
+        <span class="muted small">placed ${timeAgo(o.placed_at)}${o.paid_at ? html` · <span class="text-success-emphasis">paid</span>` : " · unpaid"}</span></div>
+      <div class="review-score"><span class="muted small">Risk score</span>
+        <strong>${num(o.fraud_score, 2)}</strong>
+        <div class="prob-bar" aria-hidden="true"><span style="width:${Math.round((o.fraud_score || 0) * 100)}%;background:var(--st-critical)"></span></div></div>
+      <div class="review-total"><span class="muted small">Total</span><strong>${viz.kesFull(o.total_kes)}</strong></div>
+    </div>
+    ${o.status_reason ? html`<p class="small mb-2"><i class="bi bi-info-circle"></i> ${o.status_reason}</p>` : ""}
+    <div class="signals">${signalChips(o.last_fraud_assessment?.signals)}</div>
+    <div class="review-actions">
+      <input class="form-control form-control-sm" maxlength="500" placeholder="Note (optional): e.g. called customer, confirmed" aria-label="Review note for ${o.order_number}">
+      <button class="btn-soft btn-sm" data-decision="reject"><i class="bi bi-x-lg"></i> Reject</button>
+      <button class="btn-brand btn-sm" data-decision="approve"><i class="bi bi-check-lg"></i> Approve</button>
+    </div>
+  </article>`));
+}
+
+async function decide(btn) {
+  const cardEl = btn.closest("[data-order]");
+  const number = cardEl.dataset.order;
+  const decision = btn.dataset.decision;
+  if (decision === "reject" && !confirm(`Reject ${number}? The order will be cancelled and its stock released.`)) return;
+  cardEl.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  try {
+    await S.admin.review(number, decision, cardEl.querySelector("input").value.trim());
+    toast(html`${number} <strong>${decision === "approve" ? "approved" : "rejected"}</strong>`, { type: "ok" });
+    cardEl.classList.add("out");
+    setTimeout(() => {
+      cardEl.remove();
+      const left = document.querySelectorAll("#queue [data-order]").length;
+      updateReviewCount(left);
+      if (!left) load(renderReview);
+    }, 250);
+  } catch (err) {
+    cardEl.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+    if (err instanceof ApiError && err.status === 409) toast(err.message, { type: "warn" });
+    else handleError(err);
+  }
+}
+
+// ------------------------------------------------------------------- router
+const RENDER = { overview: renderOverview, ml: renderML, rules: renderRules, segments: renderSegments, review: renderReview };
+
+async function load(renderer) {
+  S.ctrl?.abort();
+  S.ctrl = new AbortController();
+  const main = document.getElementById("main");
+  try {
+    await renderer(main, S.ctrl.signal);
+  } catch (err) {
+    handleError(err, document.querySelector("#main .ops-card .ops-viz, #main #queue, #main #models") || main);
+  }
+}
+
+function route() {
+  if (!S.key) { renderLogin(); return; }
+  const tab = location.hash.replace(/^#/, "");
+  S.tab = TABS.includes(tab) ? tab : "overview";
+  document.querySelectorAll("#tabs a").forEach((a) => {
+    const on = a.dataset.tab === S.tab;
+    a.classList.toggle("active", on);
+    if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
+  document.title = `${document.querySelector(`#tabs a[data-tab="${S.tab}"] span`).textContent} · Marion Ops`;
+  S.charts.clear();
+  document.getElementById("main").replaceChildren();
+  load(RENDER[S.tab]);
+  if (S.tab !== "review") S.admin.reviewQueue().then((r) => updateReviewCount(r.length)).catch(() => {});
+}
+
+document.addEventListener("click", (e) => {
+  const view = e.target.closest("[data-view]");
+  if (view) {
+    const entry = S.charts.get(view.dataset.view);
+    if (entry) { entry.mode = entry.mode === "table" ? "chart" : "table"; draw(view.dataset.view); }
+    return;
+  }
+  const days = e.target.closest("[data-days]");
+  if (days) { S.filters.days = Number(days.dataset.days); saveFilters(); route(); return; }
+  if (e.target.closest("[data-refresh], [data-retry]")) { route(); return; }
+  const decision = e.target.closest("[data-decision]");
+  if (decision) decide(decision);
+});
+
+document.addEventListener("change", (e) => {
+  if (e.target.id === "branchFilter") {
+    S.filters.branchId = e.target.value ? Number(e.target.value) : null;
+    saveFilters();
+    route();
+  }
+});
+
+document.getElementById("signOut").addEventListener("click", () => { setKey(""); S.ctrl?.abort(); renderLogin(); });
+
+async function boot() {
+  initTheme();
+  setKey(S.key);
+  window.addEventListener("hashchange", route);
+  try { S.branches = await api.branches(); } catch { S.branches = []; }
+  if (S.filters.branchId && !S.branches.some((b) => b.id === S.filters.branchId)) S.filters.branchId = null;
+  route();
+}
+
+boot();
