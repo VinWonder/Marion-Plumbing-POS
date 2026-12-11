@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en" data-bs-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operations · Marion Plumbing</title>
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0b5563">
+  <!-- Same convention as the storefront: empty = same-origin API -->
+  <meta name="marion-api" content="">
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("marion.theme"); } catch (e) {}
+      var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-bs-theme", dark ? "dark" : "light");
+    })();
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b5563'/%3E%3Cpath d='M20 46V18l12 14 12-14v28' fill='none' stroke='%23e8a25c' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/admin.css">
+</head>
+<body class="ops">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header glass ops-header">
+    <div class="container-xl header-row">
+      <a class="brand" href="admin.html" aria-label="Operations dashboard home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path d="M18 46V18l14 16 14-16v28"/></svg></span>
+        <span class="brand-text"><strong>Marion Ops</strong><small>Analytics &amp; ML</small></span>
+      </a>
+      <nav class="ops-tabs" id="tabs" aria-label="Dashboard sections">
+        <a href="#overview" data-tab="overview"><i class="bi bi-graph-up"></i><span>Overview</span></a>
+        <a href="#ml" data-tab="ml"><i class="bi bi-cpu"></i><span>ML pipeline</span></a>
+        <a href="#rules" data-tab="rules"><i class="bi bi-diagram-3"></i><span>Fundi Bundler</span></a>
+        <a href="#segments" data-tab="segments"><i class="bi bi-grid-3x3-gap"></i><span>Segments</span></a>
+        <a href="#review" data-tab="review"><i class="bi bi-shield-exclamation"></i><span>Review queue</span><span class="ops-count" id="reviewCount" hidden></span></a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn-icon" href="index.html" title="Open storefront"><i class="bi bi-shop"></i></a>
+        <button class="btn-icon" id="themeToggle" aria-label="Toggle dark mode" title="Toggle dark mode"><i class="bi bi-moon-stars"></i></button>
+        <button class="btn-icon" id="signOut" title="Forget admin key" aria-label="Sign out" hidden><i class="bi bi-box-arrow-right"></i></button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1" class="container-xl"></main>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script type="module" src="js/admin/dashboard.js"></script>
+</body>
+</html>
