@@ -1,0 +1,202 @@
+{
+ "ADH-HMP": {
+  "src": "img/products/stock/ADH-HMP.webp",
+  "illustrative": true
+ },
+ "ADH-SIL": {
+  "src": "img/products/stock/ADH-SIL.webp",
+  "illustrative": true
+ },
+ "ADH-TAN": {
+  "src": "img/products/stock/ADH-TAN.webp",
+  "illustrative": true
+ },
+ "CON-FX30": {
+  "src": "img/products/stock/CON-FX30.webp",
+  "illustrative": true
+ },
+ "CON-FX50": {
+  "src": "img/products/stock/CON-FX50.webp",
+  "illustrative": true
+ },
+ "CON-TK1": {
+  "src": "img/products/stock/CON-TK1.webp",
+  "illustrative": true
+ },
+ "CON-WK": {
+  "src": "img/products/stock/CON-WK.webp",
+  "illustrative": true
+ },
+ "DRN-BT": {
+  "src": "img/products/stock/DRN-BT.webp",
+  "illustrative": true
+ },
+ "DRN-FG": {
+  "src": "img/products/stock/DRN-FG.webp",
+  "illustrative": true
+ },
+ "DRN-SINK": {
+  "src": "img/products/stock/DRN-SINK.webp",
+  "illustrative": true
+ },
+ "GI-E12": {
+  "src": "img/products/stock/GI-E12.webp",
+  "illustrative": true
+ },
+ "GI-N12": {
+  "src": "img/products/stock/GI-N12.webp",
+  "illustrative": true
+ },
+ "GI-U34": {
+  "src": "img/products/stock/GI-U34.webp",
+  "illustrative": true
+ },
+ "PMP-BH": {
+  "src": "img/products/stock/PMP-BH.webp",
+  "illustrative": true
+ },
+ "PMP-PS": {
+  "src": "img/products/stock/PMP-PS.webp",
+  "illustrative": true
+ },
+ "PMP-SF": {
+  "src": "img/products/stock/PMP-SF.webp",
+  "illustrative": true
+ },
+ "PPR-E20": {
+  "src": "img/products/stock/PPR-E20.webp",
+  "illustrative": true
+ },
+ "PPR-FA20": {
+  "src": "img/products/stock/PPR-FA20.webp",
+  "illustrative": true
+ },
+ "PPR-P20": {
+  "src": "img/products/stock/PPR-P20.webp",
+  "illustrative": true
+ },
+ "PPR-P25": {
+  "src": "img/products/stock/PPR-P25.webp",
+  "illustrative": true
+ },
+ "PPR-S20": {
+  "src": "img/products/stock/PPR-S20.webp",
+  "illustrative": true
+ },
+ "PPR-T20": {
+  "src": "img/products/stock/PPR-T20.webp",
+  "illustrative": true
+ },
+ "PPR-V20": {
+  "src": "img/products/stock/PPR-V20.webp",
+  "illustrative": true
+ },
+ "PVC-B2": {
+  "src": "img/products/stock/PVC-B2.webp",
+  "illustrative": true
+ },
+ "PVC-B4": {
+  "src": "img/products/stock/PVC-B4.webp",
+  "illustrative": true
+ },
+ "PVC-P2": {
+  "src": "img/products/stock/PVC-P2.webp",
+  "illustrative": true
+ },
+ "PVC-P4": {
+  "src": "img/products/stock/PVC-P4.webp",
+  "illustrative": true
+ },
+ "PVC-T4": {
+  "src": "img/products/stock/PVC-T4.webp",
+  "illustrative": true
+ },
+ "SAN-BAS": {
+  "src": "img/products/stock/SAN-BAS.webp",
+  "illustrative": true
+ },
+ "SAN-CFV": {
+  "src": "img/products/stock/SAN-CFV.webp",
+  "illustrative": true
+ },
+ "SAN-PC": {
+  "src": "img/products/stock/SAN-PC.webp",
+  "illustrative": true
+ },
+ "SAN-SEAT": {
+  "src": "img/products/stock/SAN-SEAT.webp",
+  "illustrative": true
+ },
+ "SAN-WC-CC": {
+  "src": "img/products/stock/SAN-WC-CC.webp",
+  "illustrative": true
+ },
+ "TAP-BIB": {
+  "src": "img/products/stock/TAP-BIB.webp",
+  "illustrative": true
+ },
+ "TAP-BM": {
+  "src": "img/products/stock/TAP-BM.webp",
+  "illustrative": true
+ },
+ "TAP-PT": {
+  "src": "img/products/stock/TAP-PT.webp",
+  "illustrative": true
+ },
+ "TAP-SM": {
+  "src": "img/products/stock/TAP-SM.webp",
+  "illustrative": true
+ },
+ "TL-PW": {
+  "src": "img/products/stock/TL-PW.webp",
+  "illustrative": true
+ },
+ "TL-WP": {
+  "src": "img/products/stock/TL-WP.webp",
+  "illustrative": true
+ },
+ "TNK-1000": {
+  "src": "img/products/stock/TNK-1000.webp",
+  "illustrative": true
+ },
+ "TNK-5000": {
+  "src": "img/products/stock/TNK-5000.webp",
+  "illustrative": true
+ },
+ "VAL-FV12": {
+  "src": "img/products/stock/VAL-FV12.webp",
+  "illustrative": true
+ },
+ "VAL-GV1": {
+  "src": "img/products/stock/VAL-GV1.webp",
+  "illustrative": true
+ },
+ "VAL-PRV": {
+  "src": "img/products/stock/VAL-PRV.webp",
+  "illustrative": true
+ },
+ "VAL-SC12": {
+  "src": "img/products/stock/VAL-SC12.webp",
+  "illustrative": true
+ },
+ "VAL-SC34": {
+  "src": "img/products/stock/VAL-SC34.webp",
+  "illustrative": true
+ },
+ "WH-INL": {
+  "src": "img/products/stock/WH-INL.webp",
+  "illustrative": true
+ },
+ "WH-IS-MP": {
+  "src": "img/products/stock/WH-IS-MP.webp",
+  "illustrative": true
+ },
+ "WH-LZ-AD": {
+  "src": "img/products/stock/WH-LZ-AD.webp",
+  "illustrative": true
+ },
+ "WH-LZ-DU": {
+  "src": "img/products/stock/WH-LZ-DU.webp",
+  "illustrative": true
+ }
+}
