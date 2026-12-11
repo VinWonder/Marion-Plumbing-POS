@@ -248,3 +248,106 @@ export async function render(page) {
     const left = Math.round((new Date(quote.expires_at).getTime() - Date.now()) / 1000);
     if (left <= 30 && !submitting) { quote = null; fetchQuote(); return; }
     mount("#quoteTimer", html`<i class="bi bi-lock"></i> Price locked ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
+  }, 1000);
+
+  // ---------------------------------------------------------------- events
+  form.addEventListener("change", (e) => {
+    if (e.target.id === "county") { fillAreas(e.target.value, null); geo = null; }
+    if (e.target.id === "area") { geo = null; mount("#locateNote", ""); }
+    if (e.target.id === "otherPayer") $("#payerWrap").hidden = !e.target.checked;
+    syncFulfilment();
+    if (["county", "area", "fDelivery", "fPickup", "pStk", "pWa"].includes(e.target.id) || e.target.name === "branch") requote();
+  });
+  form.phone.addEventListener("input", debounce(() => { if (PHONE.test(cleanPhone(form.phone.value))) requote(); }, 500));
+  form.phone.addEventListener("blur", () => setErr("phone", form.phone.value && !PHONE.test(cleanPhone(form.phone.value))
+    ? "Enter a Safaricom/Airtel number like 0712 345 678" : ""));
+
+  $("#locateBtn").addEventListener("click", () => {
+    if (!navigator.geolocation) return mount("#locateNote", "Location isn't available on this device");
+    mount("#locateNote", "Locating…");
+    navigator.geolocation.getCurrentPosition((pos) => {
+      const { latitude: lat, longitude: lng } = pos.coords;
+      if (lat < -5 || lat > 5.5 || lng < 33.5 || lng > 42.5) return mount("#locateNote", "You appear to be outside Kenya");
+      geo = { lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5)) };
+      mount("#locateNote", html`<i class="bi bi-check-circle text-success"></i> Pinned (±${Math.round(pos.coords.accuracy)} m)`);
+      requote();
+    }, () => mount("#locateNote", "Couldn't get your location"), { enableHighAccuracy: true, timeout: 10000 });
+  });
+
+  function validate() {
+    let ok = true;
+    const phone = cleanPhone(form.phone.value);
+    const check = (name, cond, msg) => { setErr(name, cond ? "" : msg); if (!cond) ok = false; };
+    check("phone", PHONE.test(phone), "Enter a valid Kenyan mobile number");
+    check("name", $("#name").value.trim().length >= 2, "Enter your name");
+    check("email", !form.email.value.trim() || /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(form.email.value.trim()), "Check the email address");
+    if (ftype() === "delivery") {
+      check("area", Boolean($("#area").value), "Choose your area");
+      check("address", form.address.value.trim().length >= 3, "Tell the rider where to deliver");
+    }
+    if (payMethod() === "mpesa_stk" && $("#otherPayer").checked) {
+      check("payer", PHONE.test(cleanPhone($("#payer").value)), "Enter the paying M-Pesa number");
+    }
+    if (!ok) page.querySelector(".is-invalid")?.focus();
+    return ok;
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (submitting || !validate()) return;
+    submitting = true;
+    const btn = $("#placeBtn");
+    btn.disabled = true;
+    mount(btn, html`<span class="spinner-border spinner-border-sm"></span><span>Placing order…</span>`);
+    try {
+      // Address text is part of the signed quote, so always re-quote with the final details.
+      const fresh = await fetchQuote();
+      if (!fresh) return;
+      const phone = cleanPhone(form.phone.value);
+      const payer = payMethod() === "mpesa_stk" && $("#otherPayer").checked ? cleanPhone($("#payer").value) : null;
+      const res = await api.checkout({
+        quote_token: fresh.quote_token,
+        customer: { phone, full_name: $("#name").value.trim(), email: form.email.value.trim() || null },
+        payment_method: payMethod(), payer_phone: payer, device_fingerprint: deviceId(),
+      });
+      state.customer = { phone, name: $("#name").value.trim(), email: form.email.value.trim(), ftype: ftype(),
+        pay: payMethod(), subCountyId: Number($("#area").value) || null, address: form.address.value.trim(),
+        landmark: form.landmark.value.trim(), pickupBranch: Number(form.branch?.value) || null };
+      state.rememberOrder({ number: res.order_number, token: res.order_token, total: res.total_kes, placed: new Date().toISOString() });
+      cart.clear();
+      if (payMethod() === "whatsapp") track("whatsapp_export", { order: res.order_number });
+      const e164 = "+254" + phone.slice(-9);
+      openPaymentFlow({
+        number: res.order_number, token: res.order_token, total: res.total_kes, payer: payer ? "+254" + payer.slice(-9) : e164,
+        expires: res.reservation_expires_at, paybill: res.payment?.paybill || state.config.paybill,
+        whatsappUrl: res.whatsapp_url, checkoutId: res.payment?.checkout_request_id,
+        mode: payMethod() === "whatsapp" ? "whatsapp" : "stk",
+        initial: res.status === "held_for_review" ? { view: "review" }
+          : res.payment?.status === "failed" ? { view: "failed", arg: res.payment.error } : undefined,
+      });
+    } catch (err) {
+      if (err.code === "token_expired") { toast("Prices were refreshed — please confirm your order.", { type: "info" }); fetchQuote(); }
+      else if (err.code === "insufficient_stock") renderQuoteError(err);
+      else toast(errorMessage(err), { type: "err" });
+    } finally {
+      submitting = false;
+      if (quote) renderQuote(quote);
+    }
+  });
+
+  fetchQuote();
+  return () => { clearInterval(timer); quoteCtrl?.abort(); };
+}
+
+function deviceId() {
+  try {
+    let id = localStorage.getItem("marion.device");
+    if (!id) {
+      id = "fp_" + Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
+      localStorage.setItem("marion.device", id);
+    }
+    return id;
+  } catch {
+    return null;
+  }
+}
