@@ -248,3 +248,63 @@ function initWhatsAppFab() {
 // ------------------------------------------------------------------- saved for later
 function syncSavedCount() {
   const n = state.saved.length;
+  const badge = document.getElementById("savedCount");
+  badge.textContent = n;
+  badge.hidden = n === 0;
+}
+
+// ------------------------------------------------------------------- global handlers
+document.addEventListener("click", (e) => {
+  const save = e.target.closest("[data-save]");
+  if (save) {
+    e.preventDefault();
+    const id = save.dataset.save;
+    const now = state.toggleSaved(id);
+    // Every heart for this product on the page (cards in several shelves, the product page) flips together.
+    document.querySelectorAll(`[data-save="${CSS.escape(id)}"]`).forEach((b) => {
+      b.outerHTML = String(saveButton(id, now, [...b.classList].filter((c) => !["btn-save", "on"].includes(c)).join(" ")));
+    });
+    toast(now ? html`Saved. Find it under <a href="#/saved">Saved for later</a>.` : "Removed from saved", { type: now ? "ok" : "info", timeout: 2600 });
+    return;
+  }
+  const add = e.target.closest("[data-add]");
+  if (add) {
+    e.preventDefault();
+    const p = productCache.get(add.dataset.add);
+    if (p) addToCart(p, 1, add);
+  }
+});
+
+async function boot() {
+  document.getElementById("year").textContent = new Date().getFullYear();
+  initTheme();
+  search = initSearch();
+  initCart();
+  initOrdersMenu();
+  initAccountButton();
+  initCategories();
+  syncSavedCount();
+  on("saved", syncSavedCount);
+  initQuickView();
+  initTilt();
+  initHeaderScroll();
+  syncCartCounts();
+  on("cart", syncCartCounts);
+  syncAccountTab();
+  on("session", syncAccountTab);
+  // Product cards are rendered by many pages: keep their "in cart" bubbles right whenever new ones appear.
+  let countsQueued = false;
+  new MutationObserver(() => {
+    if (countsQueued) return;
+    countsQueued = true;
+    requestAnimationFrame(() => { countsQueued = false; syncCartCounts(); });
+  }).observe(document.getElementById("main"), { childList: true, subtree: true });
+  getHealth().then((h) => { state.config.mpesaMode = h.mpesa_mode; state.config.paybill = h.paybill; }).catch(() => {});
+  await Promise.all([initBranches(), loadProductPhotos()]);
+  initWhatsAppFab();
+  window.addEventListener("hashchange", route);
+  await route();
+  startLive();
+}
+
+boot();
