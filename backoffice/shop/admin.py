@@ -998,3 +998,253 @@ class BranchAdmin(admin.ModelAdmin):
                               messages.SUCCESS)
         elif created:
             self.message_user(request, f"Added {created} missing stock row(s) for {obj.name}.", messages.INFO)
+        if work and work["units_on_hand"]:
+            self.message_user(request, f"{obj.name} is closed but still holds {work['units_on_hand']} units. "
+                                       "Transfer them out under Adjust stock.", messages.WARNING)
+
+
+class StaffProfileInline(admin.StackedInline):
+    model = StaffProfile
+    can_delete = False
+    extra = 0
+    max_num = 1
+    verbose_name_plural = "Branch"
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "branch":
+            kwargs["queryset"] = Branch.objects.filter(is_active=True)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+
+admin.site.unregister(User)
+
+
+@admin.register(User)
+class StaffUserAdmin(BaseUserAdmin):
+    inlines = [StaffProfileInline]
+    list_display = ["username", "first_name", "last_name", "branch", "role", "is_active", "last_login"]
+    list_filter = ["is_active", "groups", "is_superuser"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("marion_profile__branch").prefetch_related("groups")
+
+    @admin.display(description="branch")
+    def branch(self, obj):
+        p = getattr(obj, "marion_profile", None)
+        return p.branch.name if p and p.branch_id else "All branches"
+
+    @admin.display(description="role")
+    def role(self, obj):
+        if obj.is_superuser:
+            return "Owner (everything)"
+        return ", ".join(g.name for g in obj.groups.all()) or "-"
+
+    def save_model(self, request, obj, form, change):
+        obj.is_staff = True                              # everyone created here signs in to the back office
+        super().save_model(request, obj, form, change)
+
+
+# ----------------------------------------------------------------------------- flash sales
+def _local_dt_field(label):
+    return forms.DateTimeField(label=label, input_formats=["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"],
+                               widget=forms.DateTimeInput(attrs={"type": "datetime-local"}, format="%Y-%m-%dT%H:%M"))
+
+
+class FlashSaleForm(forms.ModelForm):
+    discount_pct = forms.DecimalField(
+        label="Discount %", required=False, min_value=Decimal("1"), max_value=Decimal("90"), decimal_places=1,
+        widget=forms.NumberInput(attrs={"step": "0.5", "placeholder": "e.g. 15"}),
+        help_text="Type how much to take off and the flash price is worked out from today's selling price. "
+                  "Or type the flash price yourself and the % is shown here.")
+    starts_at = _local_dt_field("Starts")
+    ends_at = _local_dt_field("Ends")
+
+    class Meta:
+        model = FlashSale
+        fields = ["product", "branch", "discount_pct", "sale_price_kes", "starts_at", "ends_at", "units_cap", "is_active"]
+
+    MAX_DAYS = 14
+
+    class Media:
+        js = ["backoffice/flash_form.js"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "product" in self.fields:                     # absent when locked (orders already used the sale)
+            self.fields["product"].queryset = Product.objects.filter(is_active=True)
+        if "branch" in self.fields:
+            self.fields["branch"].queryset = Branch.objects.filter(is_active=True)
+            self.fields["branch"].empty_label = "All branches"
+            self.fields["branch"].help_text = ("Pick one branch, or leave it on All branches. Customers only see the sale "
+                                               "while they are shopping at that branch.")
+        if "sale_price_kes" in self.fields:
+            self.fields["sale_price_kes"].required = False      # may come from the discount % instead
+            self.fields["sale_price_kes"].help_text = "Your flash price. Any price below today's selling price is allowed."
+            if self.instance.pk:
+                self.fields["sale_price_kes"].help_text = (
+                    f"Currently set to {kes(self.instance.sale_price_kes)} "
+                    f"(list price {kes(self.instance.product.base_price_kes)}). Change it to any lower price.")
+        else:
+            self.fields.pop("discount_pct", None)               # price is locked: nothing to work out
+        if not self.instance.pk:
+            now = timezone.localtime().replace(second=0, microsecond=0)
+            self.initial.setdefault("starts_at", now)
+            self.initial.setdefault("ends_at", now.replace(hour=23, minute=59))
+
+    def clean(self):
+        data = super().clean()
+        inst = self.instance if self.instance.pk else None      # locked fields aren't posted once orders exist
+        product = data.get("product", inst.product if inst else None)
+        price = data.get("sale_price_kes", inst.sale_price_kes if inst else None)
+        start = data.get("starts_at", inst.starts_at if inst else None)
+        end = data.get("ends_at")
+        pct = data.get("discount_pct")
+        if "sale_price_kes" in data and price is None:
+            if product and pct:                      # no browser script ran: work it out from the list price
+                price = data["sale_price_kes"] = (product.base_price_kes * (100 - pct) / 100).quantize(Decimal("1"))
+            else:
+                self.add_error("sale_price_kes", "Enter a flash price or a discount %.")
+        if product and price is not None and "sale_price_kes" in data:
+            if price >= product.base_price_kes:
+                self.add_error("sale_price_kes", f"A flash price must be below the shelf price ({kes(product.base_price_kes)}).")
+        if start and end:
+            if end <= start:
+                self.add_error("ends_at", "The sale must end after it starts.")
+            elif (end - start).days >= self.MAX_DAYS:
+                self.add_error("ends_at", f"Keep a flash sale under {self.MAX_DAYS} days.")
+            if not self.instance.pk and end <= timezone.now():
+                self.add_error("ends_at", "This end time has already passed.")
+        if product and start and end and data.get("is_active", True):
+            branch = data.get("branch", inst.branch if inst else None)
+            clash = services.overlapping_flash_sale(product.pk, branch.pk if branch else None, start, end, self.instance.pk)
+            if clash:
+                raise ValidationError(f"{product.sku} already has a flash sale at that time (sale #{clash}). "
+                                      "Change the times or switch the other one off.")
+        return data
+
+
+class FlashWhenFilter(admin.SimpleListFilter):
+    title = "when"
+    parameter_name = "when"
+
+    def lookups(self, request, model_admin):
+        return [("live", "Running now"), ("upcoming", "Coming up"), ("ended", "Ended")]
+
+    def queryset(self, request, qs):
+        now = timezone.now()
+        if self.value() == "live":
+            return qs.filter(is_active=True, starts_at__lte=now, ends_at__gt=now)
+        if self.value() == "upcoming":
+            return qs.filter(is_active=True, starts_at__gt=now)
+        if self.value() == "ended":
+            return qs.filter(Q(ends_at__lte=now) | Q(is_active=False))
+        return qs
+
+
+@admin.register(FlashSale)
+class FlashSaleAdmin(admin.ModelAdmin):
+    form = FlashSaleForm
+    list_display = ["thumb", "product_sku", "product_name", "where", "price", "window", "sold_bar", "status"]
+    list_display_links = ["product_sku", "product_name"]
+    list_filter = [FlashWhenFilter, "branch"]
+    search_fields = ["product__sku", "product__name"]
+    autocomplete_fields = []
+    actions = ["stop_now"]
+    date_hierarchy = "starts_at"
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).select_related("product", "branch")
+        branch = staff_branch(request.user)
+        return qs.filter(Q(branch=branch) | Q(branch__isnull=True)) if branch else qs
+
+    def get_changelist_instance(self, request):
+        cl = super().get_changelist_instance(request)
+        self._sold = services.flash_sold([s.pk for s in cl.result_list])
+        return cl
+
+    def get_urls(self):
+        return [path("price-info/", self.admin_site.admin_view(self.price_info), name="shop_flashsale_price_info")] \
+            + super().get_urls()
+
+    def price_info(self, request):
+        """What the form's price panel needs: list price, floor, and the branches whose live price to look up."""
+        from django.http import JsonResponse
+        product = get_object_or_404(Product, pk=request.GET.get("product"), is_active=True)
+        branches = Branch.objects.filter(is_active=True).order_by("id")
+        if request.GET.get("branch"):
+            branches = branches.filter(pk=request.GET["branch"])
+        mine = staff_branch(request.user)
+        if mine:
+            branches = branches.filter(pk=mine.pk)
+        return JsonResponse({"sku": product.sku, "slug": product.slug, "base_price_kes": float(product.base_price_kes),
+                             "cost_kes": float(product.cost_price_kes),
+                             "branches": [{"id": b.pk, "name": b.name} for b in branches]})
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj and services.flash_has_orders(obj.pk):
+            return ["product", "branch", "sale_price_kes", "starts_at"]   # orders already carry this price
+        return []
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None and services.flash_has_orders(obj.pk):
+            return False
+        return super().has_delete_permission(request, obj)
+
+    @admin.display(description="")
+    def thumb(self, obj):
+        return photo_html(obj.product.sku, 36)
+
+    @admin.display(ordering="product__sku", description="SKU")
+    def product_sku(self, obj):
+        return obj.product.sku
+
+    @admin.display(ordering="product__name", description="product")
+    def product_name(self, obj):
+        return obj.product.name
+
+    @admin.display(ordering="branch", description="branch")
+    def where(self, obj):
+        return obj.branch.name if obj.branch else "All branches"
+
+    @admin.display(ordering="sale_price_kes", description="price")
+    def price(self, obj):
+        base = obj.product.base_price_kes
+        off = round((1 - obj.sale_price_kes / base) * 100) if base else 0
+        return format_html('<strong>{}</strong> <s class="mb-muted">{}</s> <span class="mb-badge bad">-{}%</span>',
+                           kes(obj.sale_price_kes), kes(base), off)
+
+    @admin.display(ordering="starts_at", description="runs")
+    def window(self, obj):
+        a, b = timezone.localtime(obj.starts_at), timezone.localtime(obj.ends_at)
+        same = a.date() == b.date()
+        return f"{a:%d %b %H:%M} – {b:%H:%M}" if same else f"{a:%d %b %H:%M} – {b:%d %b %H:%M}"
+
+    @admin.display(description="sold")
+    def sold_bar(self, obj):
+        sold = getattr(self, "_sold", {}).get(obj.pk, 0)
+        if not obj.units_cap:
+            return f"{sold} (no limit)"
+        pct = min(100, round(sold * 100 / obj.units_cap))
+        return format_html('<div class="mb-meter" title="{}%"><span style="width:{}%"></span></div> {} / {}',
+                           pct, pct, sold, obj.units_cap)
+
+    @admin.display(description="status")
+    def status(self, obj):
+        now = timezone.now()
+        sold = getattr(self, "_sold", {}).get(obj.pk, 0)
+        if not obj.is_active:
+            return badge("Switched off", "bad")
+        if obj.ends_at <= now:
+            return badge("Ended", "done")
+        if obj.starts_at > now:
+            return badge("Coming up", "wait")
+        if obj.units_cap and sold >= obj.units_cap:
+            return badge("Sold out", "warn")
+        return badge("Live", "ok")
+
+    @admin.action(description="Stop the selected sales now")
+    def stop_now(self, request, queryset):
+        n = queryset.filter(is_active=True, ends_at__gt=timezone.now()).update(is_active=False)
+        self.message_user(request, f"{n} sale(s) stopped. The shop goes back to normal prices within a minute.",
+                          messages.SUCCESS)
+
