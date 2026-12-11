@@ -498,3 +498,96 @@ html body .card-product, html body .cat-card, html body .job-card:not(.compact),
 .side-tile.plan::after, .side-tile.flash::after, .plan-band::before, .flash-head::after {
   content: ""; position: absolute; inset: 0; pointer-events: none;
   background: linear-gradient(115deg, transparent 30%, rgba(255, 255, 255, .22) 48%, transparent 66%);
+  transform: translateX(-120%); animation: sheen 6s ease-in-out infinite;
+}
+.flash-head { position: relative; overflow: hidden; }
+.plan-band::before { z-index: 0; animation-delay: -2s; }
+@keyframes sheen { 0%, 60% { transform: translateX(-120%); } 85%, 100% { transform: translateX(120%); } }
+
+/* hero: slow zoom on the photo, copy rises in, the active dot fills as the slide plays */
+.hero-slide.on .hero-media img { animation: kenburns 12s ease-out both; }
+@keyframes kenburns { from { transform: scale(1.12) translate(1.5%, -1%); } to { transform: scale(1) translate(0, 0); } }
+.hero-slide.on .hero-copy > * { animation: rise .8s var(--ease-out) both; }
+.hero-slide.on .hero-copy > :nth-child(2) { animation-delay: .08s; }
+.hero-slide.on .hero-copy > :nth-child(3) { animation-delay: .16s; }
+.hero-slide.on .hero-copy > :nth-child(4) { animation-delay: .24s; }
+@keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+.hero-dots button { position: relative; overflow: hidden; }
+.hero-dots button.on { width: 40px; background: color-mix(in srgb, var(--ink) 22%, transparent); }
+.hero-dots button.on::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--ink); transform-origin: left;
+  animation: dotfill var(--slide-ms, 7000ms) linear both; }
+.hero-carousel.paused .hero-dots button.on::after { animation-play-state: paused; }
+@keyframes dotfill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.hero-arrow { background: var(--glass-strong); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+
+/* shelves: progress bar under each auto-sliding rail */
+.rail-progress { width: min(200px, 40%); height: 4px; margin: 6px auto 0; border-radius: 99px; background: color-mix(in srgb, var(--text) 10%, transparent); overflow: hidden; }
+.rail-progress[hidden] { display: none; }
+.rail-progress span { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--brand), var(--accent)); transition: transform .45s var(--ease-out), width .3s; }
+
+/* cards tilt toward the pointer with a soft light under it */
+.card-product, .job-card, .side-tile, .cat-card { position: relative; transform-style: preserve-3d; }
+.card-product.tilting, .job-card.tilting, .cat-card.tilting { transform: perspective(900px) rotateX(var(--rx, 0)) rotateY(var(--ry, 0)) translateY(-4px); transition: transform .08s linear, box-shadow .25s; }
+.side-tile.tilting { transform: perspective(700px) rotateX(var(--rx, 0)) rotateY(var(--ry, 0)) translateY(-2px); transition: transform .08s linear; }
+.card-product::after, .job-card:not(.compact)::after, .cat-card::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0;
+  background: radial-gradient(420px circle at var(--mx, 50%) var(--my, 50%), rgba(255, 255, 255, .45), transparent 42%); transition: opacity .25s; z-index: 4; mix-blend-mode: soft-light; }
+.card-product.tilting::after, .job-card.tilting::after, .cat-card.tilting::after { opacity: 1; }
+
+/* primary buttons: a light sweep on hover, a press on click */
+.btn-add, .btn-pill { overflow: hidden; }
+.btn-add::before, .btn-pill::before { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 35%, rgba(255, 255, 255, .35) 50%, transparent 65%);
+  transform: translateX(-120%); transition: transform .6s var(--ease-out); pointer-events: none; }
+.btn-pill { position: relative; }
+.btn-add:hover::before, .btn-pill:hover::before { transform: translateX(120%); }
+.btn-add:active, .btn-pill:active, .btn-pill-dark:active { transform: scale(.97); }
+
+/* endless brand strip */
+.brand-marquee { overflow: hidden; padding: 8px 0 14px;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent); mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent); }
+.marquee-track { display: flex; gap: 16px; padding-right: 16px; width: max-content; animation: marquee 38s linear infinite; }
+.marquee-copy { display: contents; }
+.brand-marquee:hover .marquee-track, .brand-marquee:focus-within .marquee-track { animation-play-state: paused; }
+@keyframes marquee { to { transform: translateX(-50%); } }
+.brand-chip { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 190px; padding: 20px 28px;
+  border-radius: 22px; border: 1px solid var(--glass-border); color: var(--text); text-decoration: none; transition: transform .25s var(--ease-out), box-shadow .25s; }
+.brand-chip:hover { transform: translateY(-4px); color: var(--brand); }
+.brand-chip .wordmark { font-size: 1.4rem; font-weight: 800; letter-spacing: -.03em; line-height: 1; }
+.brand-chip small { color: var(--muted); font-size: .85rem; }
+
+/* every page fades in */
+#main > div { animation: pageIn .45s var(--ease-out) both; }
+@keyframes pageIn { from { opacity: 0; transform: translateY(10px); } }
+
+/* live stock dot breathes */
+.stock.ok .dot, .stock.low .dot { animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .aurora span, .marquee-track, .hero-slide.on .hero-media img, .stock .dot { animation: none !important; }
+  .brand-marquee { overflow-x: auto; }
+  .marquee-copy { display: none; }
+}
+
+/* ---------------------------------------------------------------- compact, clearly outlined search */
+.header-row .search { flex: 0 1 520px; max-width: 520px; }
+html body .search input { height: 44px; padding: 0 104px 0 44px; font-size: .92rem; background: var(--surface);
+  border: 1.5px solid color-mix(in srgb, var(--brand) 35%, var(--border)); box-shadow: 0 2px 10px rgba(10, 110, 122, .08); }
+html body .search input:focus { border-color: var(--brand); box-shadow: 0 0 0 4px color-mix(in srgb, var(--brand) 16%, transparent); }
+.search > .bi-search { left: 16px; color: var(--brand); }
+.search-btn { top: 4px; bottom: 4px; right: 4px; padding: 0 18px; font-size: .88rem; }
+.header-row { justify-content: space-between; }
+@media (max-width: 991.98px) {
+  .header-row .search { flex: 1 1 100%; max-width: none; }
+  .site-header .header-row { padding-left: 12px; padding-right: 12px; }
+  html body .search input { height: 42px; }
+}
+
+/* ---------------------------------------------------------------- brand cards with a product photo */
+.brand-chip { flex-direction: column; align-items: stretch; gap: 0; padding: 0; min-width: 210px; width: 210px; overflow: hidden; }
+.brand-pic { position: relative; display: block; height: 120px; background: var(--well); overflow: hidden; }
+.brand-pic img { width: 100%; height: 100%; object-fit: cover; transition: transform .6s var(--ease-out); }
+.brand-chip:hover .brand-pic img { transform: scale(1.07); }
+.brand-pic::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 45%, rgba(8, 30, 34, .35)); }
+.brand-pic .cat-illus { position: absolute; inset: 0; }
+.brand-body { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 14px 16px 16px; text-align: center; }
+@media (max-width: 575.98px) { .brand-chip { min-width: 170px; width: 170px; } .brand-pic { height: 100px; } }
