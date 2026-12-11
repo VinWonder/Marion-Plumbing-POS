@@ -248,3 +248,74 @@ def api_error_message(exc: Exception) -> str:
 def review_order(order_number: str, decision: str, notes: str | None) -> dict[str, Any]:
     from api.services.checkout import review_order as api_review
     return run_api(api_review, order_number, decision, notes)
+
+
+def reset_customer_password(phone_e164: str) -> dict[str, Any]:
+    from api.services.accounts import admin_reset_password
+    return run_api(admin_reset_password, phone_e164)
+
+
+# ----------------------------------------------------------------------------- dashboard
+def attention_counts(branch_id: int | None) -> dict[str, int]:
+    where, params = ("AND fulfillment_branch_id = %s", [branch_id]) if branch_id else ("", [])
+    sw, sp = ("AND branch_id = %s", [branch_id]) if branch_id else ("", [])
+    fw, fp = ("AND (branch_id IS NULL OR branch_id = %s)", [branch_id]) if branch_id else ("", [])
+    aw, ap = ("AND a.branch_id = %s", [branch_id]) if branch_id else ("", [])
+    row = _rows(f"""
+        SELECT
+          (SELECT count(*) FROM orders WHERE status = 'held_for_review' {where}) AS review,
+          (SELECT count(*) FROM orders WHERE status IN ('paid', 'processing') {where}) AS to_fulfil,
+          (SELECT count(*) FROM orders WHERE status = 'dispatched' {where}) AS on_the_way,
+          (SELECT count(*) FROM orders WHERE status = 'awaiting_payment' {where}) AS awaiting_payment,
+          (SELECT count(*) FROM orders WHERE placed_at >= date_trunc('day', now() AT TIME ZONE 'Africa/Nairobi')
+                                              AT TIME ZONE 'Africa/Nairobi' {where}) AS today,
+          (SELECT count(*) FROM stock_levels WHERE state = 'out_of_stock' AND product_on_sale {sw}) AS out_of_stock,
+          (SELECT count(*) FROM stock_levels WHERE state = 'low_stock' AND product_on_sale {sw}) AS low_stock,
+          (SELECT count(*) FROM quote_requests WHERE status = 'new') AS new_leads,
+          (SELECT count(*) FROM flash_sales WHERE is_active AND now() >= starts_at AND now() < ends_at
+              {fw}) AS live_flash,
+          (SELECT count(*) FROM stock_alerts a JOIN inventory i ON i.branch_id = a.branch_id
+              AND i.product_id = a.product_id
+           WHERE a.notified_at IS NULL AND i.quantity_on_hand - i.quantity_reserved > 0 {aw}) AS alerts_ready""",
+                params * 5 + sp * 2 + fp + ap)[0]
+    return {k: int(v or 0) for k, v in row.items()}
+
+
+# ----------------------------------------------------------------------------- flash sales
+def flash_sold(sale_ids: list[int]) -> dict[int, int]:
+    """Units sold at each sale's price (cancelled/refunded orders give units back)."""
+    if not sale_ids:
+        return {}
+    rows = _rows("""SELECT oi.flash_sale_id AS id, sum(oi.quantity)::int AS sold
+                    FROM order_items oi JOIN orders o ON o.id = oi.order_id
+                    WHERE oi.flash_sale_id = ANY(%s) AND o.status NOT IN ('cancelled', 'refunded')
+                    GROUP BY oi.flash_sale_id""", [list(sale_ids)])
+    return {r["id"]: r["sold"] for r in rows}
+
+
+def flash_has_orders(sale_id: int) -> bool:
+    return bool(_rows("SELECT 1 FROM order_items WHERE flash_sale_id = %s LIMIT 1", [sale_id]))
+
+
+def product_floor(product_id) -> Decimal:
+    """Lowest price the shop may charge (cost + 5%, the products.min_price_kes generated column)."""
+    return _rows("SELECT min_price_kes FROM products WHERE id = %s", [product_id])[0]["min_price_kes"]
+
+
+def overlapping_flash_sale(product_id, branch_id, starts_at, ends_at, exclude_id=None) -> int | None:
+    rows = _rows("""SELECT id FROM flash_sales
+                    WHERE is_active AND product_id = %s AND id <> coalesce(%s, -1)
+                      AND (branch_id IS NULL OR %s::int IS NULL OR branch_id = %s::int)
+                      AND starts_at < %s AND ends_at > %s LIMIT 1""",
+                 [product_id, exclude_id, branch_id, branch_id, ends_at, starts_at])
+    return rows[0]["id"] if rows else None
+
+
+# ----------------------------------------------------------------------------- back-in-stock requests
+def alert_availability(alert_ids: list[int]) -> dict[int, int]:
+    if not alert_ids:
+        return {}
+    rows = _rows("""SELECT a.id, coalesce(i.quantity_on_hand - i.quantity_reserved, 0) AS available
+                    FROM stock_alerts a LEFT JOIN inventory i ON i.branch_id = a.branch_id AND i.product_id = a.product_id
+                    WHERE a.id = ANY(%s)""", [list(alert_ids)])
+    return {r["id"]: r["available"] for r in rows}
