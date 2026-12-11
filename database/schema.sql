@@ -498,3 +498,195 @@ CREATE TABLE fraud_labels (
     source      text NOT NULL CHECK (source IN ('chargeback', 'manual_review', 'mpesa_reversal', 'confirmed_legit')),
     notes       text,
     labeled_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- -----------------------------------------------------------------------------
+-- Leads / quote requests (lead-scoring classification)
+-- -----------------------------------------------------------------------------
+CREATE TABLE quote_requests (
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    customer_id         uuid REFERENCES customers(id) ON DELETE SET NULL,
+    contact_name        text NOT NULL,
+    contact_phone_e164  text NOT NULL CHECK (contact_phone_e164 ~ '^\+254[17][0-9]{8}$'),
+    sub_county_id       integer NOT NULL REFERENCES sub_counties(id),
+    service_type        text NOT NULL CHECK (service_type IN ('emergency_leak', 'new_installation', 'bathroom_renovation',
+                                                               'borehole_pump', 'water_tank', 'drainage_unblock',
+                                                               'bulk_supply', 'maintenance_contract')),
+    description         text NOT NULL,
+    estimated_budget_kes numeric(12,2),
+    channel             order_channel NOT NULL DEFAULT 'web',
+    attachments_count   smallint NOT NULL DEFAULT 0,
+    priority            lead_priority,               -- dispatcher-assigned ground truth
+    predicted_priority  lead_priority,
+    priority_score      numeric(5,4),
+    scoring_model_id    integer,
+    status              lead_status NOT NULL DEFAULT 'new',
+    converted_order_id  uuid REFERENCES orders(id),
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    first_response_at   timestamptz
+);
+CREATE INDEX quote_requests_status_idx ON quote_requests (status, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- ML registry & outputs
+-- -----------------------------------------------------------------------------
+CREATE TABLE ml_models (
+    id              serial PRIMARY KEY,
+    name            text NOT NULL,          -- delivery_cost, dynamic_pricing, fraud, lead_scoring, fundi_bundler, product_segments
+    task            ml_task NOT NULL,
+    version         text NOT NULL,
+    algorithm       text NOT NULL,
+    artifact_path   text,
+    feature_names   jsonb NOT NULL DEFAULT '[]'::jsonb,
+    hyperparameters jsonb NOT NULL DEFAULT '{}'::jsonb,
+    metrics         jsonb NOT NULL DEFAULT '{}'::jsonb,
+    training_rows   integer NOT NULL DEFAULT 0,
+    is_active       boolean NOT NULL DEFAULT false,
+    trained_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (name, version)
+);
+CREATE UNIQUE INDEX ml_models_one_active ON ml_models (name) WHERE is_active;
+
+ALTER TABLE price_history  ADD FOREIGN KEY (model_id)         REFERENCES ml_models(id);
+ALTER TABLE orders         ADD FOREIGN KEY (fraud_model_id)   REFERENCES ml_models(id);
+ALTER TABLE order_items    ADD FOREIGN KEY (pricing_model_id) REFERENCES ml_models(id);
+ALTER TABLE quote_requests ADD FOREIGN KEY (scoring_model_id) REFERENCES ml_models(id);
+
+CREATE TABLE ml_pipeline_runs (
+    id              bigserial PRIMARY KEY,
+    stage           text NOT NULL,
+    status          text NOT NULL CHECK (status IN ('running', 'success', 'failed')),
+    rows_processed  integer,
+    details         jsonb NOT NULL DEFAULT '{}'::jsonb,
+    started_at      timestamptz NOT NULL DEFAULT now(),
+    finished_at     timestamptz
+);
+
+CREATE TABLE ml_predictions (
+    id          bigserial PRIMARY KEY,
+    model_id    integer NOT NULL REFERENCES ml_models(id),
+    entity_type text NOT NULL,
+    entity_id   text NOT NULL,
+    score       double precision,
+    output      jsonb NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ml_predictions_entity_idx ON ml_predictions (entity_type, entity_id, created_at DESC);
+
+-- "Fundi Bundler" rules
+CREATE TABLE association_rules (
+    id              bigserial PRIMARY KEY,
+    model_id        integer NOT NULL REFERENCES ml_models(id) ON DELETE CASCADE,
+    antecedents     uuid[] NOT NULL,
+    consequents     uuid[] NOT NULL,
+    support         double precision NOT NULL CHECK (support BETWEEN 0 AND 1),
+    confidence      double precision NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    lift            double precision NOT NULL,
+    leverage        double precision,
+    conviction      double precision,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX association_rules_antecedents_idx ON association_rules USING gin (antecedents);
+
+-- K-Means product segments driving the storefront layout
+CREATE TABLE product_segments (
+    product_id      uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    model_id        integer NOT NULL REFERENCES ml_models(id) ON DELETE CASCADE,
+    cluster_id      smallint NOT NULL,
+    segment_label   text NOT NULL,
+    centroid_distance double precision NOT NULL,
+    features        jsonb NOT NULL,
+    assigned_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (product_id, model_id)
+);
+CREATE INDEX product_segments_label_idx ON product_segments (model_id, segment_label);
+
+-- -----------------------------------------------------------------------------
+-- Read models used by the API layer
+-- -----------------------------------------------------------------------------
+CREATE VIEW v_stock_status AS
+SELECT i.branch_id,
+       b.name                                         AS branch_name,
+       i.product_id,
+       p.sku,
+       p.name                                         AS product_name,
+       i.quantity_on_hand - i.quantity_reserved       AS available,
+       CASE
+           WHEN i.quantity_on_hand - i.quantity_reserved <= 0             THEN 'out_of_stock'
+           WHEN i.quantity_on_hand - i.quantity_reserved <= i.reorder_level THEN 'low_stock'
+           ELSE 'in_stock'
+       END                                            AS stock_state,
+       i.updated_at
+FROM inventory i
+JOIN branches b ON b.id = i.branch_id
+JOIN products p ON p.id = i.product_id
+WHERE p.is_active AND b.is_active;
+
+CREATE VIEW v_active_bundles AS
+SELECT r.id, r.antecedents, r.consequents, r.support, r.confidence, r.lift
+FROM association_rules r
+JOIN ml_models m ON m.id = r.model_id AND m.is_active;
+
+CREATE VIEW v_active_segments AS
+SELECT s.product_id, s.cluster_id, s.segment_label, s.centroid_distance
+FROM product_segments s
+JOIN ml_models m ON m.id = s.model_id AND m.is_active;
+
+-- Typo-tolerant search: alias resolution + trigram similarity + full-text rank.
+CREATE OR REPLACE FUNCTION search_products(q text, max_results integer DEFAULT 20)
+RETURNS TABLE (product_id uuid, sku text, name text, score double precision, matched_via text)
+LANGUAGE sql STABLE SET search_path = marion, public AS $$
+    WITH input AS (
+        SELECT lower(immutable_unaccent(trim(q))) AS term
+    ),
+    alias_hits AS (
+        SELECT coalesce(a.product_id, p.id) AS product_id,
+               similarity(lower(a.alias), i.term)::double precision AS sim,
+               'alias:' || a.canonical AS via
+        FROM product_aliases a
+        CROSS JOIN input i
+        LEFT JOIN products p ON a.product_id IS NULL AND p.category_id = a.category_id
+        WHERE lower(a.alias) % i.term OR i.term LIKE '%' || lower(a.alias) || '%'
+    ),
+    name_hits AS (
+        SELECT p.id AS product_id,
+               greatest(word_similarity(i.term, lower(immutable_unaccent(p.name))),
+                        ts_rank(p.search_document, websearch_to_tsquery('simple', i.term)))::double precision AS sim,
+               'name' AS via
+        FROM products p CROSS JOIN input i
+        WHERE p.is_active
+          AND (i.term <% lower(immutable_unaccent(p.name))
+               OR p.search_document @@ websearch_to_tsquery('simple', i.term))
+    ),
+    ranked AS (
+        SELECT product_id, max(sim) AS score,
+               (array_agg(via ORDER BY sim DESC))[1] AS matched_via
+        FROM (SELECT * FROM alias_hits UNION ALL SELECT * FROM name_hits) u
+        WHERE product_id IS NOT NULL
+        GROUP BY product_id
+    )
+    SELECT r.product_id, p.sku, p.name, r.score, r.matched_via
+    FROM ranked r JOIN products p ON p.id = r.product_id AND p.is_active
+    ORDER BY r.score DESC, p.name
+    LIMIT max_results;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Reference data: the 47 counties of Kenya (codes per the Constitution, First Schedule)
+-- -----------------------------------------------------------------------------
+INSERT INTO counties (id, name, region) VALUES
+ (1,'Mombasa','Coast'),(2,'Kwale','Coast'),(3,'Kilifi','Coast'),(4,'Tana River','Coast'),
+ (5,'Lamu','Coast'),(6,'Taita-Taveta','Coast'),(7,'Garissa','North Eastern'),(8,'Wajir','North Eastern'),
+ (9,'Mandera','North Eastern'),(10,'Marsabit','Eastern'),(11,'Isiolo','Eastern'),(12,'Meru','Eastern'),
+ (13,'Tharaka-Nithi','Eastern'),(14,'Embu','Eastern'),(15,'Kitui','Eastern'),(16,'Machakos','Eastern'),
+ (17,'Makueni','Eastern'),(18,'Nyandarua','Central'),(19,'Nyeri','Central'),(20,'Kirinyaga','Central'),
+ (21,'Murang''a','Central'),(22,'Kiambu','Central'),(23,'Turkana','Rift Valley'),(24,'West Pokot','Rift Valley'),
+ (25,'Samburu','Rift Valley'),(26,'Trans Nzoia','Rift Valley'),(27,'Uasin Gishu','Rift Valley'),
+ (28,'Elgeyo-Marakwet','Rift Valley'),(29,'Nandi','Rift Valley'),(30,'Baringo','Rift Valley'),
+ (31,'Laikipia','Rift Valley'),(32,'Nakuru','Rift Valley'),(33,'Narok','Rift Valley'),(34,'Kajiado','Rift Valley'),
+ (35,'Kericho','Rift Valley'),(36,'Bomet','Rift Valley'),(37,'Kakamega','Western'),(38,'Vihiga','Western'),
+ (39,'Bungoma','Western'),(40,'Busia','Western'),(41,'Siaya','Nyanza'),(42,'Kisumu','Nyanza'),
+ (43,'Homa Bay','Nyanza'),(44,'Migori','Nyanza'),(45,'Kisii','Nyanza'),(46,'Nyamira','Nyanza'),
+ (47,'Nairobi','Nairobi');
+
+COMMIT;
