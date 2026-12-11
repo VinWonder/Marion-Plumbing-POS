@@ -248,3 +248,253 @@ async function renderOverview(main, signal) {
 
   const daily = d.daily.map((r) => ({ x: r.day, y: r.revenue, orders: r.orders }));
   const dailyTable = (host) => viz.table(host, [
+    { key: "x", label: "Day", format: (v) => dayLong(v) },
+    { key: "orders", label: "Orders", num: true, format: viz.full },
+    { key: "y", label: "Revenue", num: true, format: viz.kesFull }], [...daily].reverse());
+  register("revenueDaily", (host) => (daily.some((r) => r.y > 0)
+    ? viz.lineChart(host, { points: daily, label: "Revenue", yFormat: viz.compact, valueFormat: viz.kesFull,
+                            xFormat: (x, long) => (long ? dayLong(x) : dayShort(x)), color: SERIES_1 })
+    : empty(host, "No paid orders in this period.")), dailyTable);
+  register("ordersDaily", (host) => viz.columnChart(host, {
+    data: daily.map((r) => ({ label: r.x, value: r.orders })), label: "Orders", color: SERIES_2,
+    xFormat: (r, long) => (long ? dayLong(r.label) : dayShort(r.label)) }), dailyTable);
+
+  const parts = PAYMENT_PARTS.map((part) => ({ ...part, value: part.keys.reduce((s, key) => s + (d.payment_outcomes[key] || 0), 0) }));
+  register("payMix", (host) => (parts.some((x) => x.value)
+    ? viz.segmentedBar(host, { parts, label: "Payment outcomes" })
+    : empty(host, "No M-Pesa prompts in this period.")),
+  (host) => viz.table(host, [{ key: "label", label: "Outcome" }, { key: "value", label: "Payments", num: true, format: viz.full }], parts));
+
+  register("channels", (host) => (d.channels.length
+    ? viz.barList(host, { data: d.channels.map((c) => ({ label: c.channel, value: c.orders,
+        extra: [{ value: viz.kesFull(c.revenue), label: "revenue" }] })), label: "orders", color: SERIES_1 })
+    : empty(host, "No orders in this period.")),
+  (host) => viz.table(host, [{ key: "channel", label: "Channel" }, { key: "orders", label: "Orders", num: true, format: viz.full },
+                             { key: "revenue", label: "Revenue", num: true, format: viz.kesFull }], d.channels));
+
+  register("topProducts", (host) => (d.top_products.length
+    ? viz.barList(host, { data: d.top_products.map((t) => ({ label: t.name, value: t.revenue,
+        extra: [{ value: viz.full(t.units), label: "units" }] })), valueFormat: viz.kesCompact, label: "revenue", color: SERIES_1 })
+    : empty(host, "No realised sales in this period.")),
+  (host) => viz.table(host, [{ key: "sku", label: "SKU" }, { key: "name", label: "Product" },
+                             { key: "units", label: "Units", num: true, format: viz.full },
+                             { key: "revenue", label: "Revenue", num: true, format: viz.kesFull }], d.top_products));
+}
+
+// ------------------------------------------------------------------- ML pipeline
+function statusChip(status) {
+  const map = { success: ["good", "bi-check-circle-fill", "Success"], failed: ["critical", "bi-x-octagon-fill", "Failed"],
+                running: ["neutral", "bi-arrow-repeat", "Running"] };
+  const [cls, icon, label] = map[status] || ["neutral", "bi-question-circle", status];
+  return html`<span class="st-chip ${cls}"><i class="bi ${icon}" aria-hidden="true"></i>${label}</span>`;
+}
+
+function modelCard(m) {
+  const a = m.active;
+  if (!a) {
+    return html`<article class="model-card panel"><header><i class="bi ${TASK_ICONS[m.task] || "bi-cpu"}"></i>
+      <h3>${MODEL_NAMES[m.name] || m.name}</h3></header><p class="muted">No active version.</p></article>`;
+  }
+  const drivers = Object.entries(m.top_features || {}).slice(0, 6);
+  const signed = m.name === "fraud";
+  return html`<article class="model-card panel">
+    <header><span class="model-icon"><i class="bi ${TASK_ICONS[m.task] || "bi-cpu"}" aria-hidden="true"></i></span>
+      <div><h3>${MODEL_NAMES[m.name] || m.name}</h3><small class="muted">${a.algorithm}</small></div>
+      <span class="spark" data-spark="${m.name}" title="${a.headline[0]?.label || ""} across ${m.versions.length} versions"></span></header>
+    <dl class="model-metrics">${a.headline.map((h) => html`<div><dt>${h.label}</dt><dd>${metricValue(h.key, h.value)}</dd></div>`)}</dl>
+    <div class="model-meta muted"><span><i class="bi bi-tag"></i> ${a.version}</span>
+      <span><i class="bi bi-clock"></i> trained ${timeAgo(a.trained_at)}</span>
+      <span><i class="bi bi-database"></i> ${viz.full(a.training_rows || 0)} rows</span>
+      <span><i class="bi bi-layers"></i> ${m.versions.length} versions</span></div>
+    ${drivers.length ? html`<details class="model-drivers"><summary>Top drivers${signed ? " (coefficients)" : ""}</summary>
+      <div class="drivers" data-drivers="${m.name}"></div>
+      ${signed ? html`<p class="muted small mb-0"><i class="bi bi-arrow-up"></i> raises risk · <i class="bi bi-arrow-down"></i> lowers risk</p>` : ""}
+    </details>` : ""}
+  </article>`;
+}
+
+async function renderML(main, signal) {
+  mount(main, html`${filterRow()}
+    <div class="ops-section-head"><h2>Models in production</h2>
+      <button class="btn-soft btn-sm" id="reloadModels"><i class="bi bi-arrow-repeat"></i> Hot-reload active versions</button></div>
+    <div class="model-grid" id="models">${Array.from({ length: 6 }, () => html`<div class="model-card panel"><div class="sk" style="height:180px"></div></div>`)}</div>
+    <div class="ops-grid two">
+      ${card("fraudHist", "Fraud score distribution", "Orders scored in the period; the line is the review threshold")}
+      ${card("inference", "Inference volume", "Predictions logged per model in the period")}
+    </div>
+    <div class="ops-grid two">
+      ${card("fraudDecisions", "Fraud gate decisions", "By checkout stage", { table: false })}
+      ${card("runs", "Pipeline runs", "Most recent 40 feature-build and training stages", { table: false })}
+    </div>`);
+  document.getElementById("reloadModels").addEventListener("click", async (e) => {
+    e.currentTarget.disabled = true;
+    try {
+      const r = await S.admin.reloadModels();
+      const errs = Object.keys(r.load_errors || {});
+      toast(errs.length ? `Reloaded; unavailable: ${errs.join(", ")}` : `Reloaded ${Object.keys(r.loaded).length} models`,
+            { type: errs.length ? "warn" : "ok" });
+    } catch (err) { handleError(err); } finally { e.currentTarget.disabled = false; }
+  });
+
+  const d = await S.admin.ml(S.filters.days, S.filters.branchId, { signal });
+  mount("#models", d.models.length ? d.models.map(modelCard)
+    : html`<div class="ops-empty">No models registered yet. Run <code>python -m ml all</code>.</div>`);
+  for (const m of d.models) {
+    const key = m.active?.headline[0]?.key;
+    const values = key ? m.versions.map((v) => v.headline.find((h) => h.key === key)?.value).filter((v) => typeof v === "number") : [];
+    const spark = document.querySelector(`[data-spark="${m.name}"]`);
+    if (spark) viz.sparkline(spark, values, { color: SERIES_1 });
+    const host = document.querySelector(`[data-drivers="${m.name}"]`);
+    if (host) {
+      const signed = m.name === "fraud";
+      viz.barList(host, {
+        data: Object.entries(m.top_features).slice(0, 6).map(([f, v]) => ({
+          label: `${signed ? (v >= 0 ? "↑ " : "↓ ") : ""}${human(f)}`, value: Math.abs(v),
+          extra: signed ? [{ value: num(v, 3), label: "coefficient" }] : [] })),
+        valueFormat: (v) => num(v, 3), label: signed ? "|coefficient|" : "importance", color: signed ? SERIES_2 : SERIES_1 });
+    }
+  }
+
+  const fraud = d.models.find((m) => m.name === "fraud");
+  const threshold = fraud?.review_threshold;
+  const hist = d.fraud_histogram.map((b) => ({ ...b, label: `${b.from.toFixed(2)}`, value: b.n }));
+  register("fraudHist", (host) => (hist.some((b) => b.value)
+    ? viz.columnChart(host, { data: hist, label: "Orders", color: SERIES_1, tickEvery: 4,
+        xFormat: (b, long) => (long ? `Score ${b.from.toFixed(2)}–${b.to.toFixed(2)}` : b.from.toFixed(1)),
+        marker: typeof threshold === "number" ? { position: threshold * hist.length, label: `Review ≥ ${threshold.toFixed(2)}` } : null })
+    : empty(host, "No orders were scored in this period.")),
+  (host) => viz.table(host, [{ key: "label", label: "Score from", format: (_, r) => `${r.from.toFixed(2)}–${r.to.toFixed(2)}` },
+                             { key: "n", label: "Orders", num: true, format: viz.full }], hist));
+
+  register("inference", (host) => (d.inference.length
+    ? viz.barList(host, { data: d.inference.map((r) => ({ label: MODEL_NAMES[r.name] || r.name, value: r.predictions })),
+                          label: "predictions", color: SERIES_1 })
+    : empty(host, "No predictions logged in this period.")),
+  (host) => viz.table(host, [{ key: "name", label: "Model", format: (v) => MODEL_NAMES[v] || v },
+                             { key: "predictions", label: "Predictions", num: true, format: viz.full }], d.inference));
+
+  register("fraudDecisions", (host) => {
+    if (!d.fraud_decisions.length) return empty(host, "No fraud decisions in this period.");
+    const icon = { allow: ["good", "bi-check-circle-fill"], review: ["warning", "bi-eye-fill"], block: ["critical", "bi-slash-circle-fill"] };
+    mount(host, html`<div class="viz-table-wrap"><table class="viz-table"><thead><tr><th scope="col">Stage</th>
+      <th scope="col">Decision</th><th scope="col" class="num">Orders</th></tr></thead><tbody>
+      ${d.fraud_decisions.map((r) => { const [cls, ic] = icon[r.decision] || ["neutral", "bi-question-circle"];
+        return html`<tr><td>${human(r.stage || "—")}</td><td><span class="st-chip ${cls}"><i class="bi ${ic}" aria-hidden="true"></i>${r.decision}</span></td>
+        <td class="num">${viz.full(r.n)}</td></tr>`; })}</tbody></table></div>`);
+  });
+
+  register("runs", (host) => {
+    if (!d.runs.length) return empty(host, "No pipeline runs recorded yet.");
+    mount(host, html`<div class="viz-table-wrap scroll"><table class="viz-table"><thead><tr><th scope="col">Stage</th>
+      <th scope="col">Status</th><th scope="col" class="num">Rows</th><th scope="col" class="num">Duration</th><th scope="col">Started</th></tr></thead><tbody>
+      ${d.runs.map((r) => html`<tr title="${r.error || ""}"><td>${human(r.stage)}${r.error ? html`<div class="run-error">${r.error}</div>` : ""}</td>
+        <td>${statusChip(r.status)}</td><td class="num">${r.rows_processed === null ? "—" : viz.full(r.rows_processed)}</td>
+        <td class="num">${duration(r.seconds)}</td><td>${timeAgo(r.started_at)}</td></tr>`)}</tbody></table></div>`);
+  });
+}
+
+// ------------------------------------------------------------------- Fundi Bundler rules
+async function renderRules(main, signal) {
+  if (!document.getElementById("rulesFilters")) {
+    mount(main, html`<div class="ops-filters" id="rulesFilters" role="group" aria-label="Rule filters">
+        <div class="search ops-search"><i class="bi bi-search" aria-hidden="true"></i>
+          <input id="ruleQ" type="search" placeholder="Find a product in any rule…" aria-label="Filter rules by product" maxlength="80" value="${S.rules.q}"></div>
+        <label class="ops-inline">Min lift
+          <select class="form-select ops-select" id="ruleLift">${[1, 1.5, 2, 3, 5].map((v) => html`<option value="${v}" ${v === S.rules.min_lift ? "selected" : ""}>${v}×</option>`)}</select></label>
+        <label class="ops-inline">Sort by
+          <select class="form-select ops-select" id="ruleSort">${["lift", "confidence", "support"].map((v) => html`<option value="${v}" ${v === S.rules.sort ? "selected" : ""}>${v}</option>`)}</select></label>
+      </div>
+      <p class="muted" id="rulesModel">&nbsp;</p>
+      ${card("rulesScatter", "Support vs confidence", "Each dot is one rule; hover for lift. Upper right = common and reliable.", { table: false })}
+      ${card("rulesTable", "Association rules", "If a fundi buys the left side, they also buy the right side", { table: false })}`);
+    const reload = debounce(() => load(renderRules), 250);
+    document.getElementById("ruleQ").addEventListener("input", (e) => { S.rules.q = e.target.value.trim(); reload(); });
+    document.getElementById("ruleLift").addEventListener("change", (e) => { S.rules.min_lift = Number(e.target.value); load(renderRules); });
+    document.getElementById("ruleSort").addEventListener("change", (e) => { S.rules.sort = e.target.value; load(renderRules); });
+  }
+  const d = await S.admin.rules({ ...S.rules, q: S.rules.q || null, limit: 300 }, { signal });
+  document.getElementById("rulesModel").textContent = d.model
+    ? `Model ${d.model.version} · ${viz.full(Number(d.model.baskets || 0))} baskets mined · ${viz.full(d.model.rules)} rules in total · trained ${timeAgo(d.model.trained_at)} · showing ${d.rules.length} of ${d.total} matching`
+    : "No active Fundi Bundler model. Run python -m ml all.";
+  const join = (a) => (a || []).join(" + ");
+  register("rulesScatter", (host) => (d.rules.length
+    ? viz.scatter(host, {
+        points: d.rules.map((r) => ({ x: r.support, y: r.confidence, series: "rule", label: `${join(r.if_names)} → ${join(r.then_names)}`, r })),
+        series: [{ key: "rule", label: "Rule", color: SERIES_1 }], xLabel: "Support (share of baskets)", yLabel: "Confidence",
+        xFormat: (v) => viz.pct(v, 1), yFormat: (v) => viz.pct(v), label: "Association rules by support and confidence",
+        describe: (p) => [{ color: true, value: `${num(p.r.lift)}×`, label: "lift" },
+                          { value: viz.pct(p.r.confidence, 1), label: "confidence" }, { value: viz.pct(p.r.support, 2), label: "support" }] })
+    : empty(host, "No rules match these filters.")));
+  register("rulesTable", (host) => (d.rules.length
+    ? mount(host, html`<div class="viz-table-wrap scroll"><table class="viz-table"><thead><tr><th scope="col">If the basket has</th>
+        <th scope="col" aria-label="then"></th><th scope="col">Recommend</th><th scope="col" class="num">Support</th>
+        <th scope="col" class="num">Confidence</th><th scope="col" class="num">Lift</th></tr></thead><tbody>
+        ${d.rules.map((r) => html`<tr><td>${join(r.if_names)}</td><td class="muted"><i class="bi bi-arrow-right"></i></td>
+          <td><strong>${join(r.then_names)}</strong></td><td class="num">${viz.pct(r.support, 2)}</td>
+          <td class="num">${viz.pct(r.confidence, 1)}</td><td class="num"><span class="lift">${num(r.lift)}×</span></td></tr>`)}
+        </tbody></table></div>`)
+    : empty(host, "No rules match these filters.")));
+}
+
+// ------------------------------------------------------------------- K-Means segments
+const SEG_ICONS = { "Top Trending": "bi-fire", "Bulk Contractor Deals": "bi-boxes", "Essential Repair Items": "bi-tools",
+                    "Big-Ticket Upgrades": "bi-gem", "Seasonal Picks": "bi-cloud-sun", "Steady Sellers": "bi-check2-circle" };
+const mean = (xs) => (xs.length ? xs.reduce((s, v) => s + v, 0) / xs.length : null);
+
+async function renderSegments(main, signal) {
+  mount(main, html`<div class="ops-grid two">
+      ${card("segSizes", "Products per segment", "K-Means clusters, labelled by their defining trait")}
+      ${card("segProfiles", "Segment profiles", "Mean of each clustering feature (raw scale)", { table: false })}
+    </div>
+    ${card("segProducts", "Products", "", { table: false })}`);
+  const rows = await S.admin.segments({ signal });
+  if (!rows.length) { empty(document.getElementById("segSizes"), "No active segmentation model. Run python -m ml all."); return; }
+  const groups = new Map();
+  for (const r of rows) { if (!groups.has(r.segment_label)) groups.set(r.segment_label, []); groups.get(r.segment_label).push(r); }
+  const summary = [...groups].map(([label, items]) => ({
+    label, products: items.length,
+    trending: items.filter((i) => i.features.is_trending).length,
+    view_to_purchase: mean(items.map((i) => i.features.view_to_purchase_ratio ?? 0)),
+    cart_rate: mean(items.map((i) => i.features.cart_rate ?? 0)),
+    units_per_line: mean(items.map((i) => Math.expm1(i.features.log_units_per_line ?? 0))),
+    trend: mean(items.map((i) => i.features.trend_90d ?? 0)),
+    returns: mean(items.map((i) => i.features.return_rate ?? 0)),
+    price: mean(items.map((i) => Math.expm1(i.features.log_base_price ?? 0))),
+  })).sort((a, b) => b.products - a.products);
+
+  register("segSizes", (host) => viz.barList(host, {
+    data: summary.map((s) => ({ label: s.label, value: s.products, extra: [{ value: viz.full(s.trending), label: "flagged trending" }] })),
+    label: "products", color: SERIES_1 }),
+  (host) => viz.table(host, [{ key: "label", label: "Segment" }, { key: "products", label: "Products", num: true },
+                             { key: "trending", label: "Trending", num: true }], summary));
+
+  register("segProfiles", (host) => viz.table(host, [
+    { key: "label", label: "Segment" },
+    { key: "price", label: "Avg price", num: true, format: (v) => viz.kesFull(v) },
+    { key: "view_to_purchase", label: "View→buy", num: true, format: (v) => viz.pct(v, 1) },
+    { key: "cart_rate", label: "Cart rate", num: true, format: (v) => viz.pct(v, 1) },
+    { key: "units_per_line", label: "Units/line", num: true, format: (v) => num(v, 1) },
+    { key: "trend", label: "90d trend", num: true, format: (v) => num(v, 2) },
+    { key: "returns", label: "Returns", num: true, format: (v) => viz.pct(v, 1) }], summary));
+
+  const productsHost = document.getElementById("segProducts");
+  const drawProducts = () => {
+    const q = S.segmentQuery.toLowerCase();
+    const list = rows.filter((r) => (S.segment === "all" || r.segment_label === S.segment)
+      && (!q || r.name.toLowerCase().includes(q) || r.sku.toLowerCase().includes(q)));
+    mount(productsHost, html`<div class="ops-filters">
+        <div class="chip-list" role="radiogroup" aria-label="Segment">
+          ${["all", ...groups.keys()].map((g) => html`<button class="chip ${S.segment === g ? "active" : ""}" role="radio"
+            aria-checked="${S.segment === g}" data-seg="${g}">${g === "all" ? "All" : html`<i class="bi ${SEG_ICONS[g] || "bi-circle"}"></i> ${g}`}</button>`)}
+        </div>
+        <div class="search ops-search ms-auto"><i class="bi bi-search" aria-hidden="true"></i>
+          <input id="segQ" type="search" placeholder="Filter products…" aria-label="Filter products" value="${S.segmentQuery}"></div>
+      </div>
+      <div class="viz-table-wrap scroll"><table class="viz-table"><thead><tr><th scope="col">SKU</th><th scope="col">Product</th>
+        <th scope="col">Segment</th><th scope="col" class="num">Trend score</th><th scope="col" class="num">View→buy</th>
+        <th scope="col" class="num">Distance to centroid</th></tr></thead><tbody>
+        ${list.map((r) => html`<tr><td class="muted">${r.sku}</td><td>${r.name}${r.features.is_trending ? html` <span class="badge-soft badge-trend">Trending</span>` : ""}</td>
+          <td><i class="bi ${SEG_ICONS[r.segment_label] || "bi-circle"}" aria-hidden="true"></i> ${r.segment_label}</td>
+          <td class="num">${num(r.features.trend_score, 2)}</td><td class="num">${viz.pct(r.features.view_to_purchase_ratio, 1)}</td>
+          <td class="num">${num(r.centroid_distance, 2)}</td></tr>`)}
+      </tbody></table></div><p class="muted small mt-2 mb-0">${list.length} of ${rows.length} products</p>`);
