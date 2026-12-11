@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+artifacts/
+.pytest_cache/
+backoffice/staticfiles/
+node_modules/
+*.log
