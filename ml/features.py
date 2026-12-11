@@ -248,3 +248,253 @@ FRAUD_SPEC = FeatureSpec(
     target="is_fraud", time_col="placed_at", id_col="order_id",
 )
 
+
+def build_fraud_features() -> tuple[pd.DataFrame, FeatureSpec]:
+    df = read_sql("""
+        SELECT o.id::text AS order_id, o.customer_id::text AS customer_id, o.placed_at, o.channel::text AS channel,
+               o.subtotal_kes::float8 AS subtotal_kes, o.discount_kes::float8 AS discount_kes,
+               o.total_kes::float8 AS total_kes, o.total_weight_kg::float8 AS total_weight_kg,
+               o.ip_geo_lat, o.ip_geo_lng, o.device_fingerprint, o.delivery_sub_county_id,
+               cu.created_at AS customer_created_at, cu.kind::text AS customer_kind,
+               (cu.email IS NOT NULL)::int AS has_email, cu.phone_e164 AS customer_phone,
+               coalesce(ca.lat, dsc.centroid_lat, b.lat) AS dest_lat,
+               coalesce(ca.lng, dsc.centroid_lng, b.lng) AS dest_lng,
+               dsc.county_id AS dest_county_id, home.county_id AS home_county_id,
+               li.line_count, li.unit_count, li.max_unit_price, li.high_value_share,
+               fl.is_fraud AS label
+        FROM orders o
+        JOIN customers cu ON cu.id = o.customer_id
+        JOIN branches b   ON b.id = o.fulfillment_branch_id
+        LEFT JOIN customer_addresses ca ON ca.id = o.delivery_address_id
+        LEFT JOIN sub_counties dsc      ON dsc.id = o.delivery_sub_county_id
+        LEFT JOIN sub_counties home     ON home.id = cu.default_sub_county_id
+        LEFT JOIN fraud_labels fl       ON fl.order_id = o.id
+        JOIN LATERAL (
+            SELECT count(*)::int AS line_count, coalesce(sum(quantity), 0)::int AS unit_count,
+                   coalesce(max(unit_price_kes), 0)::float8 AS max_unit_price,
+                   coalesce(sum(line_total_kes) FILTER (WHERE unit_price_kes >= 5000)
+                            / nullif(sum(line_total_kes), 0), 0)::float8 AS high_value_share
+            FROM order_items WHERE order_id = o.id) li ON true
+        ORDER BY o.placed_at
+    """, parse_dates=["placed_at", "customer_created_at"])
+    if df.empty:
+        return df, FRAUD_SPEC
+
+    payments = read_sql("""
+        SELECT order_id::text AS order_id, method::text AS method, status::text AS status,
+               payer_phone_e164 AS payer, initiated_at
+        FROM payments ORDER BY initiated_at
+    """, parse_dates=["initiated_at"])
+    payments = payments.merge(df[["order_id", "customer_phone"]], on="order_id", how="left")
+    payments["failed"] = payments["status"].isin(["failed", "timeout", "cancelled"]).astype(int)
+    payments["mismatch"] = (payments["payer"].notna() & (payments["payer"] != payments["customer_phone"])).astype(int)
+
+    # M-Pesa velocity: attempts by the same payer phone across ALL orders within 24h / 7d.
+    with_phone = payments[payments["payer"].notna()].sort_values("initiated_at").copy()
+    epoch = pd.Timestamp("1970-01-01", tz="UTC")
+    with_phone["ts_s"] = (pd.to_datetime(with_phone["initiated_at"], utc=True) - epoch).dt.total_seconds()
+    for label, window_s in (("phone_attempts_24h", 86_400.0), ("phone_attempts_7d", 7 * 86_400.0)):
+        with_phone[label] = with_phone.groupby("payer")["ts_s"].transform(
+            lambda s, w=window_s: rolling_count(s.to_numpy(), w))
+    velocity = with_phone.groupby("order_id")[["phone_attempts_24h", "phone_attempts_7d"]].max()
+
+    pay_agg = payments.groupby("order_id").agg(
+        payment_attempts=("status", "size"), failed_attempts=("failed", "sum"),
+        distinct_payers=("payer", "nunique"), payer_mismatch=("mismatch", "max"),
+        payment_method=("method", "first"))
+    df = df.merge(pay_agg, on="order_id", how="left").merge(velocity, on="order_id", how="left")
+    for col in ("payment_attempts", "failed_attempts", "distinct_payers", "payer_mismatch",
+                "phone_attempts_24h", "phone_attempts_7d"):
+        df[col] = df[col].fillna(0)
+    df["payment_method"] = df["payment_method"].fillna("none")
+
+    # Shared device fingerprints: distinct customers seen on this device up to and including this order.
+    df = df.sort_values("placed_at").reset_index(drop=True)
+    device = df["device_fingerprint"].fillna("unknown:" + df["customer_id"])
+    first_pair = ~pd.DataFrame({"d": device, "c": df["customer_id"]}).duplicated()
+    df["device_customers"] = first_pair.astype(int).groupby(device).cumsum()
+
+    # Customer history (strictly prior orders).
+    df["prior_orders"] = df.groupby("customer_id").cumcount()
+    df["prior_mean_total"] = prior_group_mean(df, "customer_id", "total_kes")
+    derive_fraud(df)
+
+    # Labels: explicit labels always count; unlabelled orders are presumed legitimate only once mature.
+    cutoff = df["placed_at"].max() - pd.Timedelta(days=settings.fraud_label_maturity_days)
+    df = df[df["label"].notna() | (df["placed_at"] <= cutoff)].copy()
+    df["is_fraud"] = df["label"].astype("boolean").fillna(False).astype(int)
+    return df.drop(columns=["label", "customer_phone"]), FRAUD_SPEC
+
+
+def derive_fraud(df: pd.DataFrame) -> pd.DataFrame:
+    """Pure row-level transforms shared by training and serving (mutates and returns df).
+
+    Requires: placed_at, customer_created_at (tz-aware), total_kes, subtotal_kes, discount_kes, unit_count,
+    max_unit_price, total_weight_kg, ip_geo_lat/lng, dest_lat/lng, delivery_sub_county_id, dest_county_id,
+    home_county_id, prior_orders, prior_mean_total, plus the payment/device aggregates in FRAUD_SPEC.
+    """
+    df["amount_vs_history"] = (df["total_kes"] / df["prior_mean_total"]).fillna(1.0).clip(upper=50)
+    age_hours = (df["placed_at"] - df["customer_created_at"]).dt.total_seconds().clip(lower=0) / 3600
+    df["log_account_age_hours"] = np.log1p(age_hours)
+    df["is_new_account"] = (age_hours < 48).astype(int)
+    df["log_prior_orders"] = np.log1p(df["prior_orders"])
+
+    ip_km = haversine_np(df["ip_geo_lat"].fillna(df["dest_lat"]), df["ip_geo_lng"].fillna(df["dest_lng"]),
+                         df["dest_lat"], df["dest_lng"])
+    df["ip_distance_km"] = ip_km
+    df["log_ip_distance_km"] = np.log1p(ip_km)
+    df["ip_far_from_destination"] = (ip_km > 150).astype(int)
+    df["is_pickup"] = df["delivery_sub_county_id"].isna().astype(int)
+    df["dest_outside_home_county"] = ((df["dest_county_id"].notna())
+                                      & (df["dest_county_id"] != df["home_county_id"])).astype(int)
+
+    df["log_total"] = np.log1p(df["total_kes"])
+    df["discount_ratio"] = df["discount_kes"] / df["subtotal_kes"].clip(lower=1)
+    df["log_unit_count"] = np.log1p(df["unit_count"])
+    df["log_max_unit_price"] = np.log1p(df["max_unit_price"])
+    df["log_weight"] = np.log1p(df["total_weight_kg"])
+
+    local = to_local_naive(df["placed_at"])
+    df["hour_sin"], df["hour_cos"] = cyclical(local.dt.hour, 24)
+    df["is_night"] = ((local.dt.hour < 6) | (local.dt.hour >= 22)).astype(int)
+    df["is_weekend"] = (local.dt.day_of_week >= 5).astype(int)
+    return df
+
+
+# ----------------------------------------------------------------------------- 2b. lead scoring classification
+LEAD_SPEC = FeatureSpec(
+    name="lead_scoring",
+    numeric=["urgency_hits", "description_words", "log_budget", "budget_missing", "attachments_count",
+             "has_attachments", "is_urban", "log_prior_orders", "log_prior_spend", "is_after_hours", "is_weekend"],
+    categorical=["service_type", "channel", "customer_kind", "region"],
+    target="priority", time_col="created_at", id_col="lead_id",
+)
+URGENCY_PATTERN = re.compile(
+    r"\b(urgent|asap|emergency|burst|leak\w*|flood\w*|overflow\w*|today|blocked|haraka|sasa hivi)\b", re.IGNORECASE)
+
+
+def build_lead_features() -> tuple[pd.DataFrame, FeatureSpec]:
+    df = read_sql("""
+        SELECT q.id::text AS lead_id, q.created_at, q.service_type, q.description,
+               q.estimated_budget_kes::float8 AS estimated_budget_kes, q.channel::text AS channel,
+               q.attachments_count, q.priority::text AS priority, sc.is_urban, c.region,
+               coalesce(cu.kind::text, 'anonymous') AS customer_kind,
+               coalesce(h.prior_orders, 0) AS prior_orders, coalesce(h.prior_spend, 0)::float8 AS prior_spend
+        FROM quote_requests q
+        JOIN sub_counties sc ON sc.id = q.sub_county_id
+        JOIN counties c      ON c.id = sc.county_id
+        LEFT JOIN customers cu ON cu.id = q.customer_id
+        LEFT JOIN LATERAL (
+            SELECT count(*)::int AS prior_orders, sum(o.total_kes) AS prior_spend
+            FROM orders o
+            WHERE o.customer_id = q.customer_id AND o.placed_at < q.created_at AND o.status <> 'cancelled') h ON true
+        WHERE q.priority IS NOT NULL
+        ORDER BY q.created_at
+    """, parse_dates=["created_at"])
+    if df.empty:
+        return df, LEAD_SPEC
+    return derive_lead(df), LEAD_SPEC
+
+
+def derive_lead(df: pd.DataFrame) -> pd.DataFrame:
+    """Pure row-level transforms shared by training and serving (mutates and returns df).
+
+    Requires: description, estimated_budget_kes, attachments_count, is_urban, prior_orders, prior_spend,
+    created_at (tz-aware).
+    """
+    df["urgency_hits"] = df["description"].str.count(URGENCY_PATTERN.pattern, flags=re.IGNORECASE)
+    df["description_words"] = df["description"].str.split().str.len()
+    df["budget_missing"] = df["estimated_budget_kes"].isna().astype(int)
+    df["log_budget"] = np.log1p(df["estimated_budget_kes"].fillna(0))
+    df["has_attachments"] = (df["attachments_count"] > 0).astype(int)
+    df["is_urban"] = df["is_urban"].astype(int)
+    df["log_prior_orders"] = np.log1p(df["prior_orders"])
+    df["log_prior_spend"] = np.log1p(df["prior_spend"])
+    local = to_local_naive(df["created_at"])
+    df["is_after_hours"] = ((local.dt.hour < 8) | (local.dt.hour >= 18)).astype(int)
+    df["is_weekend"] = (local.dt.day_of_week >= 5).astype(int)
+    return df
+
+
+# ----------------------------------------------------------------------------- 3. Fundi Bundler baskets
+def build_baskets() -> tuple[pd.DataFrame, dict[str, str]]:
+    """One-hot basket matrix (orders x SKUs, bool) and a SKU -> product UUID map."""
+    lines = read_sql("""
+        SELECT oi.order_id::text AS order_id, p.sku, p.id::text AS product_id
+        FROM order_items oi
+        JOIN orders o   ON o.id = oi.order_id
+        JOIN products p ON p.id = oi.product_id
+        LEFT JOIN fraud_labels fl ON fl.order_id = o.id
+        WHERE o.status NOT IN ('cancelled', 'refunded') AND coalesce(fl.is_fraud, false) = false
+    """)
+    sku_map = dict(zip(lines["sku"], lines["product_id"]))
+    if lines.empty:
+        return pd.DataFrame(), sku_map
+    basket = pd.crosstab(lines["order_id"], lines["sku"]).gt(0)
+    basket = basket.loc[basket.sum(axis=1) >= 2]   # single-item orders carry no co-purchase signal
+    basket.columns.name = None
+    return basket, sku_map
+
+
+# ----------------------------------------------------------------------------- 4. product segmentation
+SEGMENT_SPEC = FeatureSpec(
+    name="product_segments",
+    numeric=["log_views", "view_to_purchase_ratio", "cart_rate", "log_units_per_line", "return_rate",
+             "log_velocity_90d", "trend_90d", "seasonality_cv", "price_elasticity", "log_base_price"],
+    id_col="product_id",
+)
+
+
+def _price_elasticity(weekly: pd.DataFrame) -> float:
+    """Slope of log(units) on log(price multiplier) across weeks; 0 when not identifiable."""
+    w = weekly[(weekly["units"] > 0) & (weekly["multiplier"] > 0)]
+    if len(w) < 8 or w["multiplier"].std() < 0.005:
+        return 0.0
+    slope = np.polyfit(np.log(w["multiplier"]), np.log(w["units"]), 1)[0]
+    return float(np.clip(slope, -6, 3))
+
+
+def build_segment_features() -> tuple[pd.DataFrame, FeatureSpec]:
+    products = read_sql("""
+        SELECT p.id::text AS product_id, p.sku, p.name, p.base_price_kes::float8 AS base_price_kes,
+               c.slug AS category
+        FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.is_active
+    """)
+    sales = read_sql("""
+        SELECT oi.order_id::text AS order_id, oi.product_id::text AS product_id, o.placed_at, oi.quantity,
+               (oi.unit_price_kes / oi.base_price_kes)::float8 AS multiplier, oi.line_total_kes::float8 AS revenue
+        FROM order_items oi
+        JOIN orders o ON o.id = oi.order_id
+        LEFT JOIN fraud_labels fl ON fl.order_id = o.id
+        WHERE o.status NOT IN ('cancelled') AND coalesce(fl.is_fraud, false) = false
+    """, parse_dates=["placed_at"])
+    events = read_sql("""
+        SELECT product_id::text AS product_id,
+               count(*) FILTER (WHERE kind = 'product_view') AS views,
+               count(*) FILTER (WHERE kind = 'add_to_cart')  AS carts
+        FROM user_events WHERE product_id IS NOT NULL GROUP BY product_id
+    """)
+    returns = read_sql("""
+        SELECT product_id::text AS product_id, sum(quantity)::int AS returned_units
+        FROM returns GROUP BY product_id
+    """)
+    if products.empty:
+        return products, SEGMENT_SPEC
+
+    sales["day"] = to_local_naive(sales["placed_at"])
+    as_of = sales["day"].max() if not sales.empty else pd.Timestamp.now()
+    agg = sales.groupby("product_id").agg(orders=("order_id", "nunique"), units=("quantity", "sum"),
+                                          lines=("quantity", "size"), revenue=("revenue", "sum"))
+    recent = sales[sales["day"] > as_of - pd.Timedelta(days=90)].groupby("product_id")["quantity"].sum()
+    previous = sales[(sales["day"] <= as_of - pd.Timedelta(days=90))
+                     & (sales["day"] > as_of - pd.Timedelta(days=180))].groupby("product_id")["quantity"].sum()
+
+    sales["ym"] = sales["day"].dt.to_period("M")
+    monthly = sales.groupby(["product_id", "ym"])["quantity"].sum().reset_index()
+    monthly["month"] = monthly["ym"].dt.month
+    by_month = monthly.groupby(["product_id", "month"])["quantity"].mean().unstack(fill_value=0)
+    seasonality = (by_month.std(axis=1) / by_month.mean(axis=1).replace(0, np.nan)).fillna(0)
+
+    sales["week"] = sales["day"].dt.to_period("W")
+    weekly = sales.groupby(["product_id", "week"]).agg(units=("quantity", "sum"), multiplier=("multiplier", "mean"))
