@@ -248,3 +248,51 @@ class Migration(migrations.Migration):
                 ('reorder_level', models.IntegerField()),
                 ('state', models.TextField()),
                 ('product_on_sale', models.BooleanField()),
+                ('updated_at', models.DateTimeField()),
+            ],
+            options={
+                'verbose_name': 'stock level',
+                'db_table': 'stock_levels',
+                'ordering': ['available'],
+                'managed': False,
+            },
+        ),
+        migrations.CreateModel(
+            name='SubCounty',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('name', models.TextField()),
+            ],
+            options={
+                'verbose_name': 'area',
+                'db_table': 'sub_counties',
+                'ordering': ['name'],
+                'managed': False,
+            },
+        ),
+        migrations.CreateModel(
+            name='CustomerCredential',
+            fields=[
+                ('customer', models.OneToOneField(on_delete=django.db.models.deletion.DO_NOTHING, primary_key=True, related_name='credential', serialize=False, to='shop.customer')),
+                ('failed_attempts', models.IntegerField()),
+                ('locked_until', models.DateTimeField(null=True)),
+                ('last_login_at', models.DateTimeField(null=True)),
+                ('created_at', models.DateTimeField()),
+            ],
+            options={
+                'db_table': 'customer_credentials',
+                'managed': False,
+            },
+        ),
+        migrations.CreateModel(
+            name='StaffProfile',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('branch', models.ForeignKey(blank=True, db_constraint=False, help_text="Limit this person to one branch's orders and stock. Empty = all branches.", null=True, on_delete=django.db.models.deletion.DO_NOTHING, to='shop.branch')),
+                ('user', models.OneToOneField(on_delete=django.db.models.deletion.CASCADE, related_name='marion_profile', to=settings.AUTH_USER_MODEL)),
+            ],
+            options={
+                'verbose_name': 'branch assignment',
+            },
+        ),
+    ]
