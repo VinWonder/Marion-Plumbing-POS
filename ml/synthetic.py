@@ -498,3 +498,253 @@ class Generator:
             mult -= 0.02
         mult += float(self.rng.normal(0, 0.012))
         mult = float(np.clip(mult, 0.88, 1.25))
+        price = max(spec.price * mult, self.products[p_idx]["cost"] * 1.05)
+        return round_shelf_price(price, spec.price)
+
+    def _orders(self, conn, counts: dict[str, int]) -> None:
+        n_fraud = int(self.n_orders * 0.03)
+        flags = np.array([True] * n_fraud + [False] * (self.n_orders - n_fraud))
+        self.rng.shuffle(flags)
+        day_idx = np.sort(self._order_days(self.n_orders))
+        activities = np.array([c["activity"] for c in self.customers])
+        activities = activities / activities.sum()
+        mule_phones = [self.phone() for _ in range(25)]
+        fraud_devices = [self.code(16, "fp_") for _ in range(15)]
+        legit_hours = np.arange(24)
+        legit_hour_w = np.array([.3, .2, .1, .1, .2, .5, 2, 5, 8, 10, 10, 9, 8, 8, 9, 9, 8, 7, 5, 4, 3, 2, 1, .6],
+                                dtype=float)
+        fraud_hour_w = np.array([5, 6, 6, 5, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5], dtype=float)
+
+        order_rows, item_rows, pay_rows, delivery_rows, return_rows, label_rows, address_rows = [], [], [], [], [], [], []
+        self.order_log: list[dict[str, Any]] = []
+        last_ts = self.end - timedelta(minutes=1)
+
+        for i in range(self.n_orders):
+            fraud = bool(flags[i])
+            day = self.start + timedelta(days=int(day_idx[i]))
+            if fraud:
+                hour = int(self.rng.choice(24, p=fraud_hour_w / fraud_hour_w.sum()))
+            else:
+                hour = int(self.rng.choice(legit_hours, p=legit_hour_w / legit_hour_w.sum()))
+            ts = min(day + timedelta(hours=hour, minutes=int(self.rng.integers(0, 60)),
+                                     seconds=int(self.rng.integers(0, 60))), last_ts)
+
+            # Fraud mix: ~55% throwaway accounts, ~45% account takeover of a real customer.
+            account_takeover = fraud and self.rng.random() >= 0.55
+            if fraud and not account_takeover:
+                cust = self._new_customer("retail", self.choice_weighted(self.sub_counties,
+                                                                         [s["demand"] for s in self.sub_counties]), 0)
+                cust["created_at"] = ts - timedelta(hours=float(self.rng.uniform(0.2, 40)))
+                cust["fraud_only"] = True
+                self.customers.append(cust)
+            else:
+                cust = self.customers[int(self.rng.choice(self.n_customers, p=activities))]
+            cust["order_times"].append(ts)
+            kind = cust["kind"]
+
+            channel = self.choice_weighted(["web", "whatsapp", "phone", "pos"], [0.6, 0.3, 0.05, 0.05])
+            pickup = channel == "pos" or (not fraud and self.rng.random() < 0.22)
+            if fraud:
+                pickup = False
+                dest = (self.choice_weighted(self.sub_counties, [1.0] * len(self.sub_counties))
+                        if self.rng.random() < 0.5 else cust["sc"])
+            else:
+                dest = cust["sc"] if self.rng.random() < 0.85 else self.choice_weighted(
+                    self.sub_counties, [s["demand"] for s in self.sub_counties])
+
+            if cust["address_id"] is None:
+                cust["address_id"] = len(address_rows) + 1
+                address_rows.append((cust["id"], cust["sc"]["id"], "Home" if kind == "retail" else "Site",
+                                     f"Plot {self.rng.integers(1, 900)}, {cust['sc']['name']}",
+                                     cust["addr_lat"], cust["addr_lng"], True, self.start - timedelta(days=30)))
+            if pickup:
+                b_idx = self.nearest_branch(cust["addr_lat"], cust["addr_lng"])
+                address_id, dest_sc_id = None, None
+            elif dest["id"] == cust["sc"]["id"]:
+                b_idx = self.nearest_branch(cust["addr_lat"], cust["addr_lng"])
+                address_id, dest_sc_id = cust["address_id"], dest["id"]
+            else:
+                b_idx = self.nearest_branch(dest["lat"], dest["lng"])
+                address_rows.append((cust["id"], dest["id"], "Site", f"Site near {dest['name']} market",
+                                     dest["lat"] + float(self.rng.normal(0, 0.02)),
+                                     dest["lng"] + float(self.rng.normal(0, 0.02)), False,
+                                     self.start - timedelta(days=30)))
+                address_id, dest_sc_id = len(address_rows), dest["id"]
+            branch = self.branches[b_idx]
+
+            basket = self._compose_basket(kind, ts, fraud)
+            order_id = self.uid()
+            subtotal = weight = volume = 0.0
+            lines = []
+            for line_no, (p_idx, qty) in enumerate(basket.items(), start=1):
+                spec = self.products[p_idx]["spec"]
+                price = self._realised_price(p_idx, b_idx, ts, qty, kind)
+                item_rows.append((order_id, line_no, self.products[p_idx]["id"], qty, spec.price, price))
+                subtotal += qty * price
+                weight += qty * spec.weight_kg
+                volume += qty * spec.volume_cm3
+                lines.append((p_idx, qty, price))
+
+            # IP geolocation
+            if (fraud and self.rng.random() < 0.55) or (not fraud and self.rng.random() < 0.03):  # VPNs, travel
+                if self.rng.random() < 0.4:
+                    ip_lat, ip_lng = FOREIGN_IP_POINTS[int(self.rng.integers(0, len(FOREIGN_IP_POINTS)))]
+                else:
+                    far = self.choice_weighted(self.sub_counties, [1.0] * len(self.sub_counties))
+                    ip_lat, ip_lng = far["lat"], far["lng"]
+            elif self.rng.random() < 0.15:  # mobile carrier gateways geolocate to Nairobi
+                ip_lat, ip_lng = -1.2864, 36.8172
+            else:
+                ip_lat, ip_lng = cust["addr_lat"], cust["addr_lng"]
+            ip_lat += float(self.rng.normal(0, 0.03))
+            ip_lng += float(self.rng.normal(0, 0.03))
+            device = (str(self.rng.choice(fraud_devices)) if fraud and self.rng.random() < 0.5
+                      else str(self.rng.choice(cust["devices"])))
+
+            # Status
+            age_days = (self.end - ts).total_seconds() / 86400
+            if fraud:
+                status = self.choice_weighted(["refunded", "delivered", "cancelled"], [0.5, 0.3, 0.2])
+            elif age_days < 1:
+                status = self.choice_weighted(["paid", "processing"], [0.5, 0.5])
+            elif age_days < 3:
+                status = self.choice_weighted(["dispatched", "delivered"], [0.5, 0.5])
+            else:
+                status = self.choice_weighted(["delivered", "cancelled"], [0.96, 0.04])
+
+            # Delivery
+            delivery_fee = 0.0
+            delivered_at = None
+            if dest_sc_id is not None:
+                sc = dest if dest_sc_id == dest["id"] else cust["sc"]
+                to_lat = cust["addr_lat"] if address_id == cust["address_id"] else dest["lat"]
+                to_lng = cust["addr_lng"] if address_id == cust["address_id"] else dest["lng"]
+                distance = estimate_road_km(branch["lat"], branch["lng"], to_lat, to_lng, sc["road"])
+                vehicle = vehicle_class(weight, volume, distance)
+                diesel, fuel_id = self.diesel_at(ts)
+                cost = (VEHICLE_BASE[vehicle] + VEHICLE_PER_KM[vehicle] * distance * (diesel / 170.0)
+                        * (0.85 + 0.15 * sc["road"]) + 1.8 * weight ** 0.85 + (0 if sc["urban"] else 250))
+                cost = max(100.0, cost * float(self.rng.normal(1.0, 0.07)))
+                quoted = float(round(cost * 1.12 / 10) * 10)
+                delivery_fee = quoted
+                if status != "cancelled":
+                    dispatched = ts + timedelta(hours=float(self.rng.uniform(1, 20)))
+                    speed = VEHICLE_SPEED[vehicle][0 if sc["urban"] else 1]
+                    transit = distance / speed + float(self.rng.gamma(2.0, 0.6)) * sc["road"]
+                    delivered = dispatched + timedelta(hours=transit)
+                    complete = status in ("delivered", "refunded") and delivered < self.end
+                    if status in ("paid", "processing") or dispatched >= self.end:
+                        dispatched = None
+                    delivered_at = delivered if complete else None
+                    delivery_rows.append((self.uid(), order_id, branch["id"], dest_sc_id, round(distance, 2),
+                                          round(max(weight, 0.01), 3), round(volume, 2), fuel_id, vehicle, quoted,
+                                          round(cost, 2) if complete else None,
+                                          dispatched if dispatched or complete else None, delivered_at))
+            elif status in ("delivered", "refunded"):
+                delivered_at = ts + timedelta(hours=float(self.rng.uniform(0.3, 3)))
+
+            discount = round(subtotal * 0.05, 2) if (not fraud and self.rng.random() < 0.05) else 0.0
+
+            # Payments
+            method = "mpesa_stk"
+            if channel == "pos":
+                method = self.choice_weighted(["cash", "mpesa_c2b"], [0.5, 0.5])
+            elif kind == "corporate" and self.rng.random() < 0.5:
+                method = "bank_transfer"
+            elif self.rng.random() < 0.08:
+                method = "mpesa_c2b"
+            amount = round(subtotal + delivery_fee - discount, 2)
+            paid_at = None
+            if fraud:
+                n_failed = int(self.rng.choice([0, 1, 2, 3, 4], p=[0.3, 0.25, 0.2, 0.15, 0.1]))
+                if account_takeover and self.rng.random() < 0.6:   # SIM-swap: pays from the victim's own line
+                    payers = [cust["phone"]]
+                else:
+                    payers = [str(self.rng.choice(mule_phones)) for _ in range(int(self.rng.integers(1, 3)))]
+            else:
+                n_failed = int(self.rng.choice([0, 1, 2], p=[0.86, 0.12, 0.02])) if method == "mpesa_stk" else 0
+                payers = [cust["phone"] if self.rng.random() < 0.9 else self.phone()]
+            attempt_ts = ts + timedelta(seconds=int(self.rng.integers(20, 90)))
+            for attempt in range(n_failed + 1):
+                payer = payers[attempt % len(payers)]
+                final = attempt == n_failed
+                if final and status == "cancelled" and not fraud:
+                    p_status, code, desc = "cancelled", 1032, "Request cancelled by user"
+                elif final:
+                    p_status, code, desc = "success", 0, "The service request is processed successfully."
+                else:
+                    p_status, code, desc = self.choice_weighted(
+                        [("failed", 2001, "The initiator information is invalid."),
+                         ("failed", 1, "The balance is insufficient for the transaction."),
+                         ("timeout", 1037, "DS timeout user cannot be reached"),
+                         ("cancelled", 1032, "Request cancelled by user")],
+                        [0.35, 0.25, 0.2, 0.2] if fraud else [0.05, 0.25, 0.35, 0.35])
+                is_mpesa = method.startswith("mpesa")
+                completed = attempt_ts + timedelta(seconds=int(self.rng.integers(8, 45)))
+                pay_rows.append((
+                    self.uid(), order_id, method, p_status, amount, payer if is_mpesa or method == "cash" else None,
+                    self.code(14, "MR-") if method == "mpesa_stk" else None,
+                    self.code(20, "ws_CO_") if method == "mpesa_stk" else None,
+                    self.code(10) if is_mpesa and p_status == "success" else None,
+                    code if is_mpesa else None, desc if is_mpesa else None, attempt_ts, completed))
+                if p_status == "success":
+                    paid_at = completed
+                attempt_ts = completed + timedelta(seconds=int(self.rng.integers(15, 300)))
+
+            whatsapp_payload = None
+            if channel == "whatsapp":
+                whatsapp_payload = json.dumps({"lines": [{"sku": self.products[p]["spec"].sku, "qty": q, "unit_price": pr}
+                                                         for p, q, pr in lines],
+                                               "delivery_fee": delivery_fee, "total": amount})
+            order_rows.append((order_id, cust["id"], branch["id"], address_id, dest_sc_id, channel, status,
+                               round(subtotal, 2), delivery_fee, discount, round(weight, 3), self.ip(fraud),
+                               round(ip_lat, 5), round(ip_lng, 5), device, whatsapp_payload, ts, paid_at, ts))
+
+            # Returns (defects and wrong sizes) after delivery
+            if delivered_at is not None and not fraud:
+                for p_idx, qty, price in lines:
+                    spec = self.products[p_idx]["spec"]
+                    if self.rng.random() < spec.defect_rate + 0.004:
+                        r_qty = int(self.rng.integers(1, qty + 1))
+                        created = delivered_at + timedelta(days=float(self.rng.uniform(0.5, 14)))
+                        if created < self.end:
+                            reason = self.choice_weighted(
+                                ["defective", "wrong_size", "wrong_item", "not_needed", "damaged_in_transit"],
+                                [spec.defect_rate * 40, 1.0, 0.4, 0.5, 0.3])
+                            return_rows.append((order_id, self.products[p_idx]["id"], r_qty, reason,
+                                                round(r_qty * price, 2), created))
+
+            if fraud:
+                label_rows.append((order_id, True, self.choice_weighted(["chargeback", "mpesa_reversal",
+                                                                         "manual_review"], [0.4, 0.4, 0.2]),
+                                   "Synthetic fraud case", ts + timedelta(days=float(self.rng.uniform(2, 25)))))
+            elif self.rng.random() < 0.05:
+                label_rows.append((order_id, False, "confirmed_legit", None, ts + timedelta(days=2)))
+
+            self.order_log.append({"id": order_id, "customer": cust, "ts": ts, "channel": channel,
+                                   "lines": lines, "status": status, "ip_lat": ip_lat, "ip_lng": ip_lng})
+
+        # Customers must exist before their first order.
+        for cust in self.customers:
+            if cust["created_at"] is None:
+                if cust["order_times"]:
+                    first = min(cust["order_times"])
+                    lead_days = (float(self.rng.uniform(0.01, 2)) if self.rng.random() < 0.2   # sign up and buy
+                                 else float(self.rng.uniform(2, 240)))
+                    cust["created_at"] = first - timedelta(days=lead_days)
+                else:
+                    cust["created_at"] = self.start + timedelta(days=float(self.rng.uniform(0, self.days)))
+        customer_rows = []
+        for c in self.customers:
+            kra = (f"P{self.rng.integers(0, 10**9):09d}{self.rng.choice(list('ABCDEFGHJKLMNPQRSTUVWXYZ'))}"
+                   if c["kind"] == "corporate" else None)
+            customer_rows.append((c["id"], c["phone"], c["email"], c["name"], c["kind"], kra, c["sc"]["id"],
+                                  bool(self.rng.random() < 0.3), c["created_at"], c["created_at"]))
+        counts["customers"] = copy_rows(conn, "customers", ["id", "phone_e164", "email", "full_name", "kind", "kra_pin",
+                                                            "default_sub_county_id", "marketing_opt_in", "created_at",
+                                                            "updated_at"], customer_rows)
+        counts["customer_addresses"] = copy_rows(
+            conn, "customer_addresses", ["customer_id", "sub_county_id", "label", "address_line", "lat", "lng",
+                                         "is_default", "created_at"], address_rows)
+        counts["orders"] = copy_rows(
+            conn, "orders", ["id", "customer_id", "fulfillment_branch_id", "delivery_address_id",
