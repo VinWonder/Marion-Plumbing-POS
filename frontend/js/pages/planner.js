@@ -248,3 +248,167 @@ export function jobCard(j, compact = false) {
     <span class="job-body"><strong>${j.title}</strong>${compact ? "" : html`<small>${j.blurb}</small>`}
       <span class="job-meta" data-job-meta="${j.slug}"><span>${j.time}</span><span>${j.level}</span></span></span>
     <span class="job-go"><i class="bi bi-arrow-right"></i></span></a>`;
+}
+export const plannerJobs = JOBS;
+
+// ------------------------------------------------------------------- one job
+function inputHtml(i, v) {
+  if (i.type === "stepper") {
+    return html`<div class="plan-field"><label>${i.label}</label>
+      <div class="qty" data-plan-step="${i.id}"><button type="button" data-d="-1" aria-label="Fewer"><i class="bi bi-dash"></i></button>
+        <input type="number" inputmode="numeric" min="${i.min}" max="${i.max}" value="${v}" data-plan="${i.id}" aria-label="${i.label}">
+        <button type="button" data-d="1" aria-label="More"><i class="bi bi-plus"></i></button></div></div>`;
+  }
+  if (i.type === "range") {
+    return html`<div class="plan-field"><label for="pf-${i.id}">${i.label} <output data-out="${i.id}">${v} ${i.unit}</output></label>
+      <input class="plan-range" type="range" id="pf-${i.id}" min="${i.min}" max="${i.max}" value="${v}" data-plan="${i.id}" data-unit="${i.unit}">
+      <div class="plan-range-ends"><span>${i.min} ${i.unit}</span><span>${i.max} ${i.unit}</span></div></div>`;
+  }
+  if (i.type === "toggle") {
+    return html`<label class="plan-toggle"><input type="checkbox" data-plan="${i.id}" ${v ? "checked" : ""}>
+      <span class="sw" aria-hidden="true"></span><span><strong>${i.label}</strong>${i.hint ? html`<small>${i.hint}</small>` : ""}</span></label>`;
+  }
+  return html`<div class="plan-field"><label>${i.label}</label><div class="plan-choices" role="radiogroup" aria-label="${i.label}">
+    ${i.options.map(([val, title, sub]) => html`<label class="plan-choice"><input type="radio" name="pf-${i.id}" value="${val}" data-plan="${i.id}" ${val === v ? "checked" : ""}>
+      <span><strong>${title}</strong><small>${sub}</small></span></label>`)}</div></div>`;
+}
+
+async function renderJob(page, slug) {
+  const job = jobBySlug(slug);
+  if (!job) { location.hash = "#/planner"; return; }
+  document.title = `${job.title} · Plan a job · Marion Plumbing`;
+  const values = defaults(job);
+  const overrides = new Map();     // sku -> qty typed by the shopper
+  const skipped = new Set();       // skus the shopper already has
+
+  mount(page, html`<div class="container-xl planner">
+    <nav class="crumbs" aria-label="Breadcrumb"><a href="#/">Home</a><i class="bi bi-chevron-right"></i>
+      <a href="#/planner">Plan a job</a><i class="bi bi-chevron-right"></i><span>${job.title}</span></nav>
+    <div class="plan-layout">
+      <section class="plan-form">
+        <div class="plan-title"><span class="job-ic lg"><i class="bi ${job.icon}"></i></span>
+          <div><h1>${job.title}</h1><p>${job.blurb}</p>
+            <div class="plan-chips"><span><i class="bi bi-clock"></i> ${job.time}</span><span><i class="bi bi-person-gear"></i> ${job.level}</span></div></div></div>
+        <div class="plan-inputs">${job.inputs.map((i) => inputHtml(i, values[i.id]))}</div>
+        <div id="planSummary"></div>
+        ${job.note ? html`<div class="plan-note"><i class="bi bi-exclamation-triangle"></i> ${job.note}</div>` : ""}
+        <a class="plan-fitter" href="#/service"><i class="bi bi-person-check"></i><span><strong>Rather not do it yourself?</strong>
+          <small>Book a vetted Marion fundi to fit it.</small></span><i class="bi bi-arrow-right"></i></a>
+      </section>
+      <aside class="plan-list" aria-labelledby="planListTitle">
+        <div class="plan-list-head"><h2 id="planListTitle">Your parts list</h2><button class="btn-link-x" id="planReset" hidden>Reset changes</button></div>
+        <div id="planLines"><div class="plan-loading"><span class="spinner-border spinner-border-sm"></span> Pricing at your branch…</div></div>
+        <div class="plan-total"><div><small id="planCount">&nbsp;</small><strong class="kes" id="planTotal">KES 0</strong></div>
+          <button class="btn-pill lg" id="planAdd" disabled><i class="bi bi-cart-plus"></i> <span>Add all to cart</span></button></div>
+        <a class="plan-wa" id="planWa" target="_blank" rel="noopener" hidden><i class="bi bi-whatsapp"></i> Send this list to the branch</a>
+      </aside>
+    </div></div>`);
+
+  let cat;
+  try {
+    cat = await getCatalogue(state.branchId);
+  } catch (err) {
+    mount("#planLines", html`<div class="empty small"><i class="bi bi-wifi-off"></i><p class="mt-2">${errorMessage(err)}</p></div>`);
+    return;
+  }
+  remember([...cat.values()]);
+
+  let lines = [];
+  const draw = () => {
+    lines = resolve(job, values, cat).map((l) => ({ ...l, qty: overrides.get(l.sku) ?? l.qty }));
+    const summary = job.summary?.(values, cat);
+    mount("#planSummary", summary || "");
+    page.querySelector("#planReset").hidden = !overrides.size && !skipped.size;
+    mount("#planLines", lines.map((l) => {
+      const out = l.p.stock && l.p.stock.available <= 0;
+      const on = !skipped.has(l.sku) && !out;
+      return html`<div class="plan-line ${on ? "" : "off"}" data-product="${l.p.id}">
+        <label class="plan-check" title="${out ? "Out of stock at this branch" : "Untick if you already have it"}">
+          <input type="checkbox" data-skip="${l.sku}" ${on ? "checked" : ""} ${out ? "disabled" : ""} aria-label="Include ${l.p.name}"></label>
+        <a href="#/product/${l.p.slug}" class="plan-thumb">${productArt(l.p)}</a>
+        <div class="plan-line-info"><a href="#/product/${l.p.slug}" class="name">${l.p.name}</a><small>${l.why}</small>
+          ${l.p.stock ? stockPill(l.p.id, l.p.stock.branch_id, l.p.stock.available, l.p.stock.message, true) : ""}</div>
+        <div class="plan-line-qty"><div class="qty sm" data-line-qty="${l.sku}">
+          <button type="button" data-d="-1" aria-label="Fewer"><i class="bi bi-dash"></i></button>
+          <input type="number" inputmode="numeric" min="1" max="10000" value="${l.qty}" aria-label="Quantity of ${l.p.name}">
+          <button type="button" data-d="1" aria-label="More"><i class="bi bi-plus"></i></button></div>
+          <strong class="kes">${kes(l.p.price_kes * l.qty)}</strong></div></div>`;
+    }));
+    const picked = lines.filter((l) => !skipped.has(l.sku) && !(l.p.stock && l.p.stock.available <= 0));
+    const total = picked.reduce((s, l) => s + l.p.price_kes * l.qty, 0);
+    countUp(page.querySelector("#planTotal"), total, kes);
+    mount("#planCount", `${picked.length} of ${lines.length} parts · ${picked.reduce((n, l) => n + l.qty, 0)} items`);
+    const add = page.querySelector("#planAdd");
+    add.disabled = !picked.length;
+    const b = state.branch;
+    const wa = page.querySelector("#planWa");
+    if (b?.whatsapp_e164 && picked.length) {
+      const text = [`Hello Marion ${b.name.split(" - ")[0]}, please price this list for "${job.title}":`,
+        ...picked.map((l) => `• ${l.qty} × ${l.p.name} (${l.p.sku})`), `Website total: ${kes(total)}`].join("\n");
+      wa.href = `https://wa.me/${b.whatsapp_e164.replace(/\D/g, "")}?text=${encodeURIComponent(text)}`;
+      wa.hidden = false;
+    } else wa.hidden = true;
+    return picked;
+  };
+
+  const setValue = (id, raw) => {
+    const def = job.inputs.find((i) => i.id === id);
+    if (def.type === "toggle") values[id] = !!raw;
+    else if (def.type === "choice") values[id] = raw;
+    else values[id] = Math.max(def.min, Math.min(def.max, Math.round(Number(raw) || def.min)));
+    if (def.type === "range") mount(page.querySelector(`[data-out="${id}"]`), `${values[id]} ${def.unit}`);
+    draw();
+  };
+  const form = page.querySelector(".plan-form");
+  form.addEventListener("input", (e) => {
+    const el = e.target.closest("[data-plan]");
+    if (el) setValue(el.dataset.plan, el.type === "checkbox" ? el.checked : el.value);
+  });
+  form.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-plan-step] [data-d]");
+    if (!btn) return;
+    const box = btn.closest("[data-plan-step]");
+    const input = box.querySelector("input");
+    setValue(box.dataset.planStep, Number(input.value) + Number(btn.dataset.d));
+    input.value = values[box.dataset.planStep];
+  });
+
+  const list = page.querySelector(".plan-list");
+  const setLineQty = (sku, qty) => {
+    const base = resolve(job, values, cat).find((l) => l.sku === sku)?.qty;
+    const q = Math.max(1, Math.min(10000, Math.round(Number(qty) || 1)));
+    if (q === base) overrides.delete(sku); else overrides.set(sku, q);
+    draw();
+  };
+  list.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-line-qty] [data-d]");
+    if (btn) {
+      const box = btn.closest("[data-line-qty]");
+      setLineQty(box.dataset.lineQty, Number(box.querySelector("input").value) + Number(btn.dataset.d));
+    }
+  });
+  list.addEventListener("change", (e) => {
+    const skip = e.target.closest("[data-skip]");
+    if (skip) { if (skip.checked) skipped.delete(skip.dataset.skip); else skipped.add(skip.dataset.skip); draw(); return; }
+    const box = e.target.closest("[data-line-qty]");
+    if (box) setLineQty(box.dataset.lineQty, e.target.value);
+  });
+  page.querySelector("#planReset").addEventListener("click", () => { overrides.clear(); skipped.clear(); draw(); });
+  page.querySelector("#planAdd").addEventListener("click", (e) => {
+    const picked = draw();
+    if (!picked.length) return;
+    picked.slice(1).forEach((l) => {
+      cart.add(l.p, l.qty);
+      track("add_to_cart", { productId: l.p.id, qty: l.qty, source: "planner", job: job.slug });
+    });
+    addToCart(picked[0].p, picked[0].qty, e.currentTarget);      // first line animates + toasts (and tracks)
+    bumpCartBadge();
+    toast(html`Added the <strong>${job.title.toLowerCase()}</strong> list: ${picked.length} parts.`, {
+      type: "ok", action: { label: "Go to cart", onClick: () => { location.hash = "#/cart"; } } });
+  });
+  draw();
+}
+
+export function render(page, params) {
+  return params.job ? renderJob(page, params.job) : renderIndex(page);
+}
