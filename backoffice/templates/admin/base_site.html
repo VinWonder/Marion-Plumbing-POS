@@ -1,0 +1,11 @@
+{% extends "admin/base.html" %}{% load static %}
+{% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | Marion back office{% endblock %}
+{% block extrastyle %}{{ block.super }}<link rel="stylesheet" href="{% static 'backoffice/admin.css' %}">{% endblock %}
+{% block branding %}
+<div id="site-name"><a href="{% url 'admin:index' %}" class="mb-brand">
+  <span class="mb-mark">M</span><span><strong>Marion</strong> back office</span></a>
+  {% if staff_branch %}<span class="mb-branch">{{ staff_branch.name }}</span>{% endif %}</div>
+{% endblock %}
+{% block userlinks %}<a href="{{ storefront_url }}" target="_blank" rel="noopener">Open the shop</a> /
+  <a href="{{ storefront_url }}admin.html" target="_blank" rel="noopener">Sales analytics</a> / {{ block.super }}{% endblock %}
+{% block nav-global %}{% endblock %}
