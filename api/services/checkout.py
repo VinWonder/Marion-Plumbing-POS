@@ -248,3 +248,253 @@ async def create_order(conn: AsyncConnection, registry: ModelRegistry, mpesa: Mp
         volume = sum(dims[p]["v"] * q for p, q in wanted.items())
 
         address_id = None
+        if f["type"] == "delivery":
+            sc = await get_sub_county(conn, f["sub_county_id"])
+            cur = await conn.execute("""
+                INSERT INTO customer_addresses (customer_id, sub_county_id, label, address_line, landmark, lat, lng)
+                VALUES (%s, %s, 'Delivery', %s, %s, %s, %s) RETURNING id""",
+                                     (customer_id, f["sub_county_id"], f["address_line"], f["landmark"],
+                                      f["lat"] if f["lat"] is not None else sc["centroid_lat"],
+                                      f["lng"] if f["lng"] is not None else sc["centroid_lng"]))
+            address_id = (await cur.fetchone())["id"]
+
+        delivery = quote["delivery"]
+        cur = await conn.execute("""
+            INSERT INTO orders (customer_id, fulfillment_branch_id, delivery_address_id, delivery_sub_county_id,
+                                channel, status, subtotal_kes, delivery_fee_kes, total_weight_kg, client_ip,
+                                ip_geo_lat, ip_geo_lng, device_fingerprint, reservation_expires_at)
+            VALUES (%s, %s, %s, %s, %s, 'awaiting_payment', %s, %s, %s, %s, %s, %s, %s,
+                    now() + make_interval(mins => %s))
+            RETURNING id::text AS id, order_number, placed_at, total_kes::float8 AS total_kes,
+                      reservation_expires_at, fulfillment_branch_id""",
+                                 (customer_id, branch_id, address_id, f["sub_county_id"],
+                                  "whatsapp" if is_whatsapp else quote["channel"], quote["subtotal"],
+                                  delivery["fee_kes"] if delivery else 0, round(weight, 3), meta.ip,
+                                  meta.geo_lat, meta.geo_lng, req.device_fingerprint, minutes))
+        order = await cur.fetchone()
+
+        async with conn.cursor() as c:
+            await c.executemany("""
+                INSERT INTO order_items (order_id, line_no, product_id, quantity, base_price_kes, unit_price_kes,
+                                         pricing_model_id, flash_sale_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                                [(order["id"], n, l["p"], l["q"], l["b"], l["u"], l["m"], l.get("f"))
+                                 for n, l in enumerate(quote["lines"], start=1)])
+        await reserve_stock(conn, order)
+
+        if delivery:
+            cur = await conn.execute("""
+                SELECT id FROM fuel_price_index WHERE region = 'Nairobi' AND effective_from <= current_date
+                ORDER BY effective_from DESC LIMIT 1""")
+            fuel = await cur.fetchone()
+            await conn.execute("""
+                INSERT INTO deliveries (order_id, origin_branch_id, destination_sub_county_id, distance_km,
+                                        package_weight_kg, package_volume_cm3, fuel_index_id, vehicle_class,
+                                        quoted_fee_kes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                               (order["id"], branch_id, f["sub_county_id"], delivery["distance_km"],
+                                max(weight, 0.001), max(volume, 1), fuel["id"] if fuel else None,
+                                delivery["vehicle_class"], delivery["fee_kes"]))
+            if delivery.get("delivery_model_id"):
+                await log_prediction(conn, delivery["delivery_model_id"], "order", order["id"],
+                                     delivery["estimated_cost_kes"], {"stage": "delivery_quote", **delivery})
+
+        fraud = await score_order(conn, registry, order["id"], "pre_payment", payer,
+                                  "mpesa_c2b" if is_whatsapp else "mpesa_stk")
+        status = "awaiting_payment"
+        if fraud.decision == "block":
+            status = "held_for_review"
+            await conn.execute("""UPDATE orders SET status = 'held_for_review', status_reason = %s WHERE id = %s""",
+                               (f"Pre-payment fraud gate (p={fraud.probability})", order["id"]))
+
+    result = {"order_id": order["id"], "order_number": order["order_number"], "order_token": order_token(order["id"]),
+              "status": status, "status_message": STATUS_MESSAGES[status], "total_kes": order["total_kes"],
+              "reservation_expires_at": order["reservation_expires_at"], "payment": None, "whatsapp_url": None,
+              "status_url": f"/api/orders/{order['order_number']}"}
+    if status == "held_for_review":
+        return result
+    if is_whatsapp:
+        result["whatsapp_url"] = await whatsapp.attach_order_message(conn, order["id"])
+        result["payment"] = {"method": "mpesa_c2b", "status": "awaiting_customer", "amount_kes": order["total_kes"],
+                             "paybill": settings.mpesa_shortcode, "account_reference": order["order_number"],
+                             "customer_message": f"Pay via M-Pesa Paybill {settings.mpesa_shortcode}, "
+                                                 f"account {order['order_number']}"}
+    else:
+        result["payment"] = await initiate_stk(conn, mpesa, order, payer)
+    return result
+
+
+async def initiate_stk(conn: AsyncConnection, mpesa: MpesaClient, order: dict[str, Any], payer: str) -> dict[str, Any]:
+    amount = int(math.ceil(order["total_kes"]))
+    try:
+        res = await mpesa.stk_push(payer, amount, order["order_number"], "Marion Order", callback_url(settings))
+    except (MpesaError, OSError) as exc:
+        log.warning("STK push failed for %s: %s", order["order_number"], exc)
+        await conn.execute("""
+            INSERT INTO payments (order_id, method, status, amount_kes, payer_phone_e164, result_desc, completed_at)
+            VALUES (%s, 'mpesa_stk', 'failed', %s, %s, %s, now())""", (order["id"], amount, payer, str(exc)[:500]))
+        return {"method": "mpesa_stk", "status": "failed", "amount_kes": amount,
+                "error": "We could not reach M-Pesa. Please retry, or finalise via WhatsApp."}
+    await conn.execute("""
+        INSERT INTO payments (order_id, method, status, amount_kes, payer_phone_e164, merchant_request_id,
+                              checkout_request_id)
+        VALUES (%s, 'mpesa_stk', 'pending', %s, %s, %s, %s)""",
+                       (order["id"], amount, payer, res.merchant_request_id, res.checkout_request_id))
+    return {"method": "mpesa_stk", "status": "pending", "amount_kes": amount,
+            "checkout_request_id": res.checkout_request_id, "customer_message": res.customer_message}
+
+
+async def retry_payment(conn: AsyncConnection, mpesa: MpesaClient, order_number: str, token: str,
+                        payer_phone: str | None) -> dict[str, Any]:
+    cur = await conn.execute("""
+        SELECT o.id::text AS id, o.order_number, o.status::text AS status, o.total_kes::float8 AS total_kes,
+               o.reservation_expires_at > now() AS reservation_live, c.phone_e164 AS customer_phone,
+               EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.status = 'pending'
+                       AND p.initiated_at > now() - interval '60 seconds') AS stk_in_flight
+        FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.order_number = %s""", (order_number,))
+    order = await cur.fetchone()
+    if order is None:
+        raise not_found("Order")
+    check_order_token(order["id"], token)
+    if order["status"] != "awaiting_payment" or not order["reservation_live"]:
+        raise ApiError(409, "not_payable", f"Order is {order['status']} and cannot be paid now")
+    if order["stk_in_flight"]:
+        raise ApiError(429, "payment_in_progress", "A payment prompt was just sent; check your phone")
+    return await initiate_stk(conn, mpesa, order, payer_phone or order["customer_phone"])
+
+
+async def apply_payment_success(conn: AsyncConnection, registry: ModelRegistry, order_id: str) -> str:
+    """Call inside a transaction after a payment row was marked success. Returns the new order status."""
+    order = await _lock_order(conn, order_id)
+    if order["status"] in ("paid", "processing", "dispatched", "delivered", "refunded"):
+        return order["status"]
+    cur = await conn.execute("""
+        SELECT coalesce(sum(amount_kes), 0)::float8 AS paid FROM payments WHERE order_id = %s AND status = 'success'""",
+                             (order_id,))
+    paid = (await cur.fetchone())["paid"]
+    if paid + 0.5 < order["total_kes"]:
+        await conn.execute("UPDATE orders SET status_reason = %s WHERE id = %s",
+                           (f"Partial payment: KES {paid:,.0f} of {order['total_kes']:,.0f}", order_id))
+        return order["status"]
+    if order["status"] == "cancelled":                  # paid after the reservation expired
+        shortages = await reserve_stock(conn, order)
+        if shortages:
+            await conn.execute("""
+                UPDATE orders SET status = 'held_for_review', paid_at = now(),
+                       status_reason = 'Paid after reservation expired and stock is no longer available' WHERE id = %s""",
+                               (order_id,))
+            return "held_for_review"
+
+    fraud = await score_order(conn, registry, order_id, "post_payment")
+    if order["status"] == "held_for_review" or fraud.decision != "allow":
+        reason = (f"Post-payment fraud review (p={fraud.probability})" if fraud.decision != "allow"
+                  else "Held before payment; awaiting manual review")
+        await conn.execute("""
+            UPDATE orders SET status = 'held_for_review', paid_at = coalesce(paid_at, now()), status_reason = %s
+            WHERE id = %s""", (reason, order_id))
+        return "held_for_review"
+    await commit_sale(conn, order)
+    await conn.execute("""
+        UPDATE orders SET status = 'paid', paid_at = now(), reservation_expires_at = NULL, status_reason = NULL
+        WHERE id = %s""", (order_id,))
+    return "paid"
+
+
+# ----------------------------------------------------------------------------- M-Pesa webhooks
+async def handle_stk_callback(conn: AsyncConnection, registry: ModelRegistry, payload: dict[str, Any],
+                              source_ip: str | None) -> dict[str, Any]:
+    checkout_id = str(((payload.get("Body") or {}).get("stkCallback") or {}).get("CheckoutRequestID", "unknown"))
+    cur = await conn.execute("""
+        INSERT INTO mpesa_callbacks (checkout_request_id, payload, source_ip) VALUES (%s, %s, %s) RETURNING id""",
+                             (checkout_id, json.dumps(payload), source_ip))
+    callback_id = (await cur.fetchone())["id"]
+    outcome: dict[str, Any] = {"callback_id": callback_id}
+    try:
+        cb = parse_stk_callback(payload)
+        async with conn.transaction():
+            cur = await conn.execute("""
+                SELECT id::text AS id, order_id::text AS order_id, status::text AS status, amount_kes::float8 AS amount
+                FROM payments WHERE checkout_request_id = %s FOR UPDATE""", (cb.checkout_request_id,))
+            payment = await cur.fetchone()
+            if payment is None:
+                raise LookupError(f"Unknown CheckoutRequestID {cb.checkout_request_id}")
+            if payment["status"] in FINAL_PAYMENT_STATES:
+                outcome["duplicate"] = True
+            elif cb.result_code == 0:
+                if cb.amount is not None and cb.amount + 0.5 < payment["amount"]:
+                    log.warning("STK amount mismatch for %s: %s < %s", cb.checkout_request_id, cb.amount,
+                                payment["amount"])
+                await conn.execute("""
+                    UPDATE payments SET status = 'success', mpesa_receipt_number = %s, result_code = 0, result_desc = %s,
+                           amount_kes = coalesce(%s, amount_kes), completed_at = coalesce(%s, now())
+                    WHERE id = %s""", (cb.receipt, cb.result_desc, cb.amount, cb.transaction_time, payment["id"]))
+                outcome["order_status"] = await apply_payment_success(conn, registry, payment["order_id"])
+            else:
+                status = {1032: "cancelled", 1037: "timeout"}.get(cb.result_code, "failed")
+                await conn.execute("""
+                    UPDATE payments SET status = %s, result_code = %s, result_desc = %s, completed_at = now()
+                    WHERE id = %s""", (status, cb.result_code, cb.result_desc, payment["id"]))
+                outcome["payment_status"] = status
+        await conn.execute("UPDATE mpesa_callbacks SET processed_at = now() WHERE id = %s", (callback_id,))
+    except Exception as exc:   # never 5xx to Safaricom; keep the raw payload for reconciliation
+        log.exception("STK callback %s failed", callback_id)
+        await conn.execute("UPDATE mpesa_callbacks SET processing_error = %s WHERE id = %s",
+                           (repr(exc)[:1000], callback_id))
+        outcome["error"] = repr(exc)
+    return outcome
+
+
+async def validate_c2b(conn: AsyncConnection, payload: dict[str, Any]) -> dict[str, str]:
+    ref = str(payload.get("BillRefNumber", "")).strip().upper()
+    cur = await conn.execute("""
+        SELECT 1 FROM orders WHERE order_number = %s AND status IN ('awaiting_payment', 'held_for_review')""", (ref,))
+    if await cur.fetchone() is None:
+        return {"ResultCode": "C2B00012", "ResultDesc": "Rejected: unknown or closed order number"}
+    return {"ResultCode": "0", "ResultDesc": "Accepted"}
+
+
+async def handle_c2b_confirmation(conn: AsyncConnection, registry: ModelRegistry, payload: dict[str, Any],
+                                  source_ip: str | None) -> dict[str, Any]:
+    trans_id = str(payload.get("TransID", "unknown"))
+    cur = await conn.execute("""
+        INSERT INTO mpesa_callbacks (checkout_request_id, payload, source_ip) VALUES (%s, %s, %s) RETURNING id""",
+                             (f"c2b:{trans_id}", json.dumps(payload), source_ip))
+    callback_id = (await cur.fetchone())["id"]
+    outcome: dict[str, Any] = {"callback_id": callback_id}
+    try:
+        c2b = parse_c2b(payload)
+        async with conn.transaction():
+            cur = await conn.execute("SELECT id::text AS id FROM orders WHERE order_number = %s", (c2b.bill_ref,))
+            order = await cur.fetchone()
+            if order is None:
+                raise LookupError(f"Unmatched C2B payment {c2b.trans_id} for account '{c2b.bill_ref}'")
+            cur = await conn.execute("""
+                INSERT INTO payments (order_id, method, status, amount_kes, payer_phone_e164, mpesa_receipt_number,
+                                      result_code, result_desc, initiated_at, completed_at)
+                VALUES (%s, 'mpesa_c2b', 'success', %s, %s, %s, 0, 'C2B confirmation',
+                        coalesce(%s, now()), coalesce(%s, now()))
+                ON CONFLICT (mpesa_receipt_number) DO NOTHING RETURNING id""",
+                                     (order["id"], c2b.amount, c2b.phone, c2b.trans_id, c2b.trans_time, c2b.trans_time))
+            if await cur.fetchone() is None:
+                outcome["duplicate"] = True
+            else:
+                outcome["order_status"] = await apply_payment_success(conn, registry, order["id"])
+        await conn.execute("UPDATE mpesa_callbacks SET processed_at = now() WHERE id = %s", (callback_id,))
+    except Exception as exc:
+        log.exception("C2B confirmation %s failed", callback_id)
+        await conn.execute("UPDATE mpesa_callbacks SET processing_error = %s WHERE id = %s",
+                           (repr(exc)[:1000], callback_id))
+        outcome["error"] = repr(exc)
+    return outcome
+
+
+# ----------------------------------------------------------------------------- order status / ops
+async def order_status(conn: AsyncConnection, order_number: str, token: str) -> dict[str, Any]:
+    cur = await conn.execute("""
+        SELECT o.id::text AS id, o.order_number, o.status::text AS status, o.status_reason, o.channel::text AS channel,
+               o.subtotal_kes::float8 AS subtotal_kes, o.delivery_fee_kes::float8 AS delivery_fee_kes,
+               o.total_kes::float8 AS total_kes, o.placed_at, o.paid_at, o.reservation_expires_at,
+               b.name AS branch_name, sc.name AS delivery_area, o.whatsapp_payload
+        FROM orders o JOIN branches b ON b.id = o.fulfillment_branch_id
+        LEFT JOIN sub_counties sc ON sc.id = o.delivery_sub_county_id
+        WHERE o.order_number = %s""", (order_number,))
