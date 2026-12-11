@@ -248,3 +248,86 @@ async def resolve_product_id(conn: AsyncConnection, id_or_slug: str) -> str:
               OR (%(v)s ~* '^[0-9a-f-]{36}$' AND id::text = lower(%(v)s)))""", {"v": id_or_slug})
     row = await cur.fetchone()
     if row is None:
+        raise not_found("Product")
+    return row["id"]
+
+
+async def product_stock(conn: AsyncConnection, product_id: str) -> list[dict[str, Any]]:
+    cur = await conn.execute("""
+        SELECT branch_id, branch_name, available, stock_state, updated_at,
+               (SELECT reorder_level FROM inventory i WHERE i.branch_id = v.branch_id AND i.product_id = v.product_id)
+                   AS reorder_level
+        FROM v_stock_status v WHERE product_id = %s ORDER BY branch_id""", (product_id,))
+    rows = await cur.fetchall()
+    for r in rows:
+        r["message"] = stock_message(r["available"], r.pop("reorder_level"), r["branch_name"])
+    return rows
+
+
+async def product_detail(conn: AsyncConnection, registry: ModelRegistry, id_or_slug: str,
+                         branch_id: int | None) -> dict[str, Any]:
+    pid = await resolve_product_id(conn, id_or_slug)
+    branch = await get_branch(conn, branch_id)
+    card = (await product_cards(conn, registry, [pid], branch))[0]
+    cur = await conn.execute("""
+        SELECT p.description, p.unit_of_measure, p.weight_kg::float8 AS weight_kg, p.specs
+        FROM products p WHERE p.id = %s""", (pid,))
+    extra = await cur.fetchone()
+    _, tiers = await price_items(conn, registry, [(pid, 1), (pid, 10), (pid, 25)], branch["id"])
+    return {**card, **extra,
+            "price_tiers": [{"min_quantity": t["quantity"], "unit_price_kes": t["unit_price_kes"]} for t in tiers],
+            "stock_by_branch": await product_stock(conn, pid),
+            "frequently_bought_together": (await recommendations(conn, registry, [pid], 4, branch["id"]))["items"]}
+
+
+# ----------------------------------------------------------------------------- Fundi Bundler
+RECS_SQL = """
+WITH rules AS (
+    SELECT b.id, b.antecedents, b.consequents, b.confidence, b.lift
+    FROM v_active_bundles b WHERE b.antecedents <@ %(ids)s::uuid[]
+), candidates AS (
+    SELECT x.pid, r.id AS rule_id, r.confidence, r.lift, r.lift * r.confidence AS score
+    FROM rules r CROSS JOIN LATERAL unnest(r.consequents) AS x(pid)
+    WHERE NOT (x.pid = ANY(%(ids)s::uuid[]))
+), best AS (
+    SELECT DISTINCT ON (pid) pid, rule_id, confidence, lift, score FROM candidates ORDER BY pid, score DESC
+)
+SELECT best.pid::text AS product_id, best.confidence, best.lift, best.score,
+       (SELECT string_agg(p.name, ' + ' ORDER BY p.name)
+          FROM association_rules ar CROSS JOIN LATERAL unnest(ar.antecedents) a(pid) JOIN products p ON p.id = a.pid
+         WHERE ar.id = best.rule_id) AS because
+FROM best JOIN products p ON p.id = best.pid AND p.is_active
+ORDER BY best.score DESC
+LIMIT %(limit)s
+"""
+
+
+async def recommendations(conn: AsyncConnection, registry: ModelRegistry, product_ids: list[str], limit: int,
+                          branch_id: int | None) -> dict[str, Any]:
+    branch = await get_branch(conn, branch_id)
+    picks: list[dict[str, Any]] = []
+    if product_ids:
+        cur = await conn.execute(RECS_SQL, {"ids": product_ids, "limit": limit})
+        for r in await cur.fetchall():
+            picks.append({"product_id": r["product_id"], "source": "fundi_bundler",
+                          "reason": f"Fundis who bought {r['because']} also bought this",
+                          "confidence": round(r["confidence"], 3), "lift": round(r["lift"], 2)})
+    if len(picks) < limit:      # top up with best sellers from the same shelf (or overall trending)
+        exclude = list(product_ids) + [p["product_id"] for p in picks]
+        cur = await conn.execute(f"""
+            WITH {POPULARITY_CTE}
+            SELECT s.product_id::text AS product_id, s.segment_label
+            FROM v_active_segments s LEFT JOIN pop ON pop.product_id = s.product_id
+            WHERE NOT (s.product_id = ANY(%(exclude)s::uuid[]))
+              AND (cardinality(%(ids)s::uuid[]) = 0 OR s.segment_label IN (
+                   SELECT segment_label FROM v_active_segments WHERE product_id = ANY(%(ids)s::uuid[])))
+            ORDER BY coalesce(pop.units, 0) DESC LIMIT %(n)s""",
+                                 {"exclude": exclude, "ids": product_ids, "n": limit - len(picks)})
+        for r in await cur.fetchall():
+            picks.append({"product_id": r["product_id"], "source": "segment_popularity",
+                          "reason": f"Popular in {r['segment_label']}", "confidence": None, "lift": None})
+    cards = {c["id"]: c for c in await product_cards(conn, registry, [p["product_id"] for p in picks], branch)}
+    items = [{**cards[p["product_id"]], "recommendation": {k: v for k, v in p.items() if k != "product_id"}}
+             for p in picks if p["product_id"] in cards]
+    bundle_total = sum(i["price_kes"] for i in items[:3])
+    return {"items": items, "bundle_total_kes": bundle_total}
