@@ -248,3 +248,127 @@ export async function render(main) {
           <span class="eyebrow">For contractors &amp; fundis</span>
           <h2 id="promoTitle">Buy for the whole site. Pay less per piece.</h2>
           <p>Bulk prices kick in at 10 and 25 units on pipes and fittings, worked out live in your cart.
+            Prefer to talk? Send your list on WhatsApp and the branch prices it for you.</p>
+        </div>
+        <div class="promo-ctas">
+          <a class="btn-pill-dark" href="#/shelf/Bulk%20Contractor%20Deals">Shop bulk deals <i class="bi bi-arrow-right"></i></a>
+          ${branch?.whatsapp_e164 ? html`<a class="btn-pill-wa" target="_blank" rel="noopener" href="${waLink(branch)}"><i class="bi bi-whatsapp"></i> Send a list</a>` : ""}
+        </div>
+      </section>
+
+      <div id="shelvesB"></div>
+
+      <section class="home-sec reveal" aria-labelledby="exploreTitle">
+        ${sectionHead("Explore more", "Hot water, and a plumber to fit it.", null, "exploreTitle")}
+        <div class="feature-cards">
+          <a class="feature-card" href="#/category/water-heating">
+            <img src="img/stock/cat-water-heating.webp" alt="" loading="lazy" width="1400" height="1050">
+            <div><span class="eyebrow">Water heating</span><h3>Instant showers &amp; heaters</h3>
+              <span class="btn-pill-light">Shop water heating <i class="bi bi-arrow-right"></i></span></div></a>
+          <a class="feature-card" href="#/service">
+            <img src="img/stock/service.webp" alt="" loading="lazy" width="1400" height="1050">
+            <div><span class="eyebrow">Marion Fundi Network</span><h3>Need it installed? Book a plumber.</h3>
+              <p>Burst pipes and no-water emergencies go to the front of the queue.</p>
+              <span class="btn-pill">Book a plumber <i class="bi bi-arrow-right"></i></span></div></a>
+        </div>
+      </section>
+
+      <div id="branchStrip">${branchStrip()}</div>
+    </div>`);
+
+  const stopCarousel = startCarousel(main);
+  reveal(main);
+  fillHeroCats(main).catch(() => mount("#heroCats", ""));
+
+  const loadFlash = () => api.flashSales(state.branchId, 12).then((res) => {
+    remember(res.items);
+    mount("#flash", flashBand(res));
+    autoRails(main, 3200);
+    const txt = main.querySelector("#sideFlashTxt");
+    if (txt && res.items.length) mount(txt, html`${plural(res.items.length, "deal")} · ends in <span data-countdown="${res.ends_at}">--:--:--</span>`);
+    else if (txt && res.next_starts_at) mount(txt, html`Next sale in <span data-countdown="${res.next_starts_at}">--:--:--</span>`);
+    reveal(main);
+    startCountdowns();
+  }).catch(() => {});
+  loadFlash();
+  main.addEventListener("countdown:end", () => setTimeout(loadFlash, 1500));
+
+  main.addEventListener("click", (e) => {
+    const nav = e.target.closest("[data-rail]");
+    if (nav) {
+      const track = nav.parentElement.querySelector(".rail");
+      track.scrollBy({ left: Number(nav.dataset.rail) * track.clientWidth * 0.9, behavior: "smooth" });
+      return;
+    }
+    const pick = e.target.closest("[data-pick-branch]");
+    if (pick) {   // the header's branch menu re-renders the page and announces the change
+      document.querySelector(`#branchMenu [data-branch="${pick.dataset.pickBranch}"]`)?.click();
+      return;
+    }
+    if (e.target.closest("[data-forget-viewed]")) { state.forgetViewed(); mount("#recent", ""); }
+  });
+
+  topCategories().then((tops) => {
+    mount("#homeCats", tops.map((c) => html`<a class="cat-card" href="#/category/${c.slug}">
+      <span class="cat-card-img">${categoryArt(c.slug)}</span>
+      <span class="cat-card-body"><span><strong>${c.name}</strong><small>${plural(c.total, "product")}</small></span>
+        <i class="bi bi-arrow-right"></i></span></a>`));
+  }).catch(() => mount("#homeCats", ""));
+
+  Promise.all([getBrands(), getCatalogue(state.branchId).catch(() => new Map())]).then(([brands, catalogue]) => {
+    // Each brand shows a photo of one of its own products (its own photo first, then an illustrative one);
+    // brands without any photo fall back to their category's picture.
+    const pictureFor = (b) => {
+      const items = [...catalogue.values()].filter((p) => p.brand === b.name);
+      const own = items.find((p) => productPhotos.get(p.sku) && !productPhotos.get(p.sku).illustrative);
+      const any = own || items.find((p) => productPhotos.get(p.sku));
+      return any ? html`<img src="${productPhotos.get(any.sku).src}" alt="" loading="lazy" decoding="async" width="420" height="240">`
+        : categoryArt(b.top_category);
+    };
+    // Endless strip: the list is rendered twice and slid by half its width, so it loops without a jump.
+    const chips = brands.map((b) => html`<a class="brand-chip" href="#/products?brand=${encodeURIComponent(b.name)}">
+      <span class="brand-pic">${pictureFor(b)}</span>
+      <span class="brand-body"><span class="wordmark">${b.name}</span><small>${plural(b.product_count, "product")}</small></span></a>`);
+    const box = main.querySelector("#homeBrands");
+    box.className = "brand-marquee";
+    mount(box, html`<div class="marquee-track">${chips}<span class="marquee-copy" aria-hidden="true">${chips}</span></div>`);
+    box.querySelectorAll(".marquee-copy a").forEach((a) => { a.tabIndex = -1; });
+  }).catch(() => mount("#homeBrands", ""));
+
+  const viewed = state.viewed.slice(0, 10);
+  if (viewed.length >= 2) {
+    api.productsByIds(viewed.map((v) => v.id), state.branchId).then((items) => {
+      if (items.length < 2) return;
+      remember(items);
+      mount("#recent", rail("Recently viewed", items, { sub: "Pick up where you left off, with today's prices and stock.",
+        link: false, extra: html`<button class="btn-link-x" data-forget-viewed>Clear</button>` }));
+      reveal(main);
+      autoRails(main);
+    }).catch(() => {});
+  }
+
+  try {
+    const data = await api.storefront(state.branchId, 10);
+    data.shelves.forEach((s) => remember(s.products));
+    // Deals = products the live pricing model currently prices below list, biggest saving first (no fake timers).
+    const seen = new Set();
+    const deals = data.shelves.flatMap((s) => s.products)
+      .filter((p) => !seen.has(p.id) && seen.add(p.id) && !p.flash && p.price_kes < p.base_price_kes - 0.5
+        && (!p.stock || p.stock.available > 0))
+      .sort((a, b) => (a.price_kes / a.base_price_kes) - (b.price_kes / b.base_price_kes))
+      .slice(0, 12);
+    if (deals.length >= 3) {
+      mount("#deals", rail("Today's best prices", deals, { tone: "deals", link: "#/products",
+        sub: "Live prices below the usual list price at your branch." }));
+    }
+    const shelves = data.shelves.filter((s) => s.products.length);
+    mount("#shelvesA", shelves.slice(0, 2).map((s) => rail(s.title, s.products)));
+    mount("#shelvesB", shelves.slice(2).map((s) => rail(s.title, s.products)));
+    reveal(main);
+    autoRails(main);
+  } catch (err) {
+    mount("#shelvesA", html`<div class="empty"><i class="bi bi-wifi-off"></i><p class="mt-3">${errorMessage(err)}</p>
+      <button class="btn-pill-outline" onclick="location.reload()">Retry</button></div>`);
+  }
+  return stopCarousel;
+}
