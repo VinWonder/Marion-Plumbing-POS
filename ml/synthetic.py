@@ -248,3 +248,253 @@ FOREIGN_IP_POINTS = [(0.3476, 32.5825), (-6.7924, 39.2083), (9.0300, 38.7400)]  
 
 
 class Generator:
+    def __init__(self, n_orders: int, n_customers: int, n_leads: int, days: int, seed: int):
+        self.rng = np.random.default_rng(seed)
+        self.n_orders, self.n_customers, self.n_leads, self.days = n_orders, n_customers, n_leads, days
+        self.end = datetime.combine(date.today(), time(0, 0), tzinfo=EAT)
+        self.start = self.end - timedelta(days=days)
+        self.used_phones: set[str] = set()
+        self.used_codes: set[str] = set()
+
+    # ------------------------------------------------------------------ helpers
+    def uid(self) -> uuid.UUID:
+        return uuid.UUID(bytes=self.rng.bytes(16), version=4)
+
+    def phone(self) -> str:
+        while True:
+            prefix = "7" if self.rng.random() < 0.85 else "1"
+            number = f"+254{prefix}{self.rng.integers(0, 10**8):08d}"
+            if number not in self.used_phones:
+                self.used_phones.add(number)
+                return number
+
+    def code(self, length: int, prefix: str = "") -> str:
+        alphabet = np.array(list("ABCDEFGHJKLMNPQRSTUVWXYZ0123456789"))
+        while True:
+            value = prefix + "".join(self.rng.choice(alphabet, size=length))
+            if value not in self.used_codes:
+                self.used_codes.add(value)
+                return value
+
+    def ip(self, suspicious: bool) -> str:
+        if suspicious and self.rng.random() < 0.6:
+            first = int(self.rng.choice([185, 45, 102, 197]))
+        else:
+            first = int(self.rng.choice([41, 105, 154, 196]))
+        return f"{first}.{self.rng.integers(1, 255)}.{self.rng.integers(0, 256)}.{self.rng.integers(1, 255)}"
+
+    def choice_weighted(self, items: list[Any], weights: list[float]) -> Any:
+        w = np.asarray(weights, dtype=float)
+        return items[int(self.rng.choice(len(items), p=w / w.sum()))]
+
+    # ------------------------------------------------------------------ main
+    def run(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with connect() as conn:
+            self._reference(conn, counts)
+            self._market(conn, counts)
+            self._customers(conn, counts)
+            self._orders(conn, counts)
+            self._leads(conn, counts)
+            self._events(conn, counts)
+            self._inventory(conn, counts)
+        return counts
+
+    # ------------------------------------------------------------------ reference
+    def _reference(self, conn, counts: dict[str, int]) -> None:
+        self.sub_counties: list[dict[str, Any]] = []
+        for (county_id, name, lat, lng, urban, road), demand in zip(SUB_COUNTIES, SUB_COUNTY_DEMAND):
+            sid = conn.execute(
+                "INSERT INTO sub_counties (county_id, name, centroid_lat, centroid_lng, is_urban, road_access_idx) "
+                "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id", (county_id, name, lat, lng, urban, road)).fetchone()[0]
+            self.sub_counties.append({"id": sid, "county_id": county_id, "name": name, "lat": lat, "lng": lng,
+                                      "urban": urban, "road": road, "demand": demand})
+        self.sc_by_name = {s["name"]: s for s in self.sub_counties}
+        counts["sub_counties"] = len(self.sub_counties)
+
+        self.branches: list[dict[str, Any]] = []
+        for code, name, sc_name, street, lat, lng, wa in BRANCHES:
+            bid = conn.execute(
+                "INSERT INTO branches (code, name, sub_county_id, street_address, lat, lng, whatsapp_e164) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (code, name, self.sc_by_name[sc_name]["id"], street, lat, lng, wa)).fetchone()[0]
+            self.branches.append({"id": bid, "code": code, "lat": lat, "lng": lng})
+        counts["branches"] = len(self.branches)
+
+        brand_ids = {b: conn.execute("INSERT INTO brands (name) VALUES (%s) RETURNING id", (b,)).fetchone()[0]
+                     for b in BRANDS}
+        self.category_ids: dict[str, int] = {}
+        for slug, name, parent in CATEGORIES:
+            self.category_ids[slug] = conn.execute(
+                "INSERT INTO categories (parent_id, slug, name) VALUES (%s,%s,%s) RETURNING id",
+                (self.category_ids.get(parent) if parent else None, slug, name)).fetchone()[0]
+
+        self.products: list[dict[str, Any]] = []
+        rows = []
+        for spec in PRODUCTS:
+            pid = self.uid()
+            cost = round(spec.price * float(self.rng.uniform(0.62, 0.80)), 2)
+            slug = spec.sku.lower()
+            specs = {"material": "brass" if spec.brand in ("Vado", "Pegler") else "mixed", "warranty_months":
+                     int(self.rng.choice([0, 6, 12, 24]))}
+            if spec.size:
+                specs["size"] = spec.size
+            rows.append((pid, spec.sku, spec.name, slug, brand_ids[spec.brand], self.category_ids[spec.category],
+                         f"{spec.name} - stocked for Kenyan fundis and contractors.", spec.size, spec.weight_kg,
+                         spec.volume_cm3, spec.price, cost, json.dumps(specs), self.start - timedelta(days=60)))
+            self.products.append({"id": pid, "spec": spec, "cost": cost})
+        copy_rows(conn, "products", ["id", "sku", "name", "slug", "brand_id", "category_id", "description",
+                                     "size_spec", "weight_kg", "volume_cm3", "base_price_kes", "cost_price_kes",
+                                     "specs", "created_at"], rows)
+        self.prod_by_sku = {p["spec"].sku: i for i, p in enumerate(self.products)}
+        counts["products"] = len(rows)
+
+        alias_rows = [(self.products[self.prod_by_sku[sku]]["id"] if sku else None,
+                       self.category_ids[cat] if cat else None, alias, canonical, kind)
+                      for alias, canonical, kind, sku, cat in ALIASES]
+        counts["product_aliases"] = copy_rows(conn, "product_aliases",
+                                              ["product_id", "category_id", "alias", "canonical", "kind"], alias_rows)
+        counts["price_history"] = copy_rows(
+            conn, "price_history", ["product_id", "price_kes", "source", "effective_from"],
+            [(p["id"], p["spec"].price, "manual", self.start - timedelta(days=60)) for p in self.products])
+
+    # ------------------------------------------------------------------ fuel + stock
+    def _market(self, conn, counts: dict[str, int]) -> None:
+        first_month = date(self.start.year, self.start.month, 1)
+        months = []
+        d = first_month
+        while d <= self.end.date():
+            months.append(d)
+            d = date(d.year + (d.month // 12), d.month % 12 + 1, 1)
+        diesel = 168.0
+        self.fuel: list[tuple[date, float, int]] = []
+        for m in months:
+            diesel = float(np.clip(diesel + self.rng.normal(0, 3.5) + 1.5 * math.sin(m.month / 12 * 2 * math.pi),
+                                   150, 195))
+            fid = conn.execute(
+                "INSERT INTO fuel_price_index (region, effective_from, diesel_kes_per_l, petrol_kes_per_l) "
+                "VALUES ('Nairobi', %s, %s, %s) RETURNING id", (m, round(diesel, 2), round(diesel + 14.5, 2))
+            ).fetchone()[0]
+            self.fuel.append((m, round(diesel, 2), fid))
+        counts["fuel_price_index"] = len(self.fuel)
+
+        # Weekly stock levels per branch/product with occasional supply shocks.
+        self.n_weeks = self.days // 7 + 2
+        self.stock = np.zeros((len(self.branches), len(self.products), self.n_weeks), dtype=int)
+        snapshot_rows = []
+        for b_idx, branch in enumerate(self.branches):
+            branch_scale = 1.0 if branch["code"] in ("NYM", "IND") else 0.45
+            for p_idx, prod in enumerate(self.products):
+                spec = prod["spec"]
+                target = {"pipe": 160, "fitting": 600, "consumable": 220, "unit": 45, "bulky": 14}[spec.qty_class]
+                target = max(3, int(target * branch_scale))
+                shock_left = 0
+                for w in range(self.n_weeks):
+                    if shock_left == 0 and self.rng.random() < 0.05:
+                        shock_left = int(self.rng.integers(1, 4))
+                    if shock_left > 0:
+                        level = int(self.rng.integers(0, 4))
+                        shock_left -= 1
+                    else:
+                        level = int(target * self.rng.uniform(0.35, 1.25))
+                    self.stock[b_idx, p_idx, w] = level
+                    snapshot_rows.append((self.start.date() + timedelta(days=7 * w), branch["id"], prod["id"], level))
+        counts["inventory_snapshots"] = copy_rows(
+            conn, "inventory_snapshots", ["snapshot_date", "branch_id", "product_id", "quantity_on_hand"],
+            snapshot_rows)
+
+    def diesel_at(self, ts: datetime) -> tuple[float, int]:
+        current = self.fuel[0]
+        for entry in self.fuel:
+            if entry[0] <= ts.date():
+                current = entry
+        return current[1], current[2]
+
+    def nearest_branch(self, lat: float, lng: float) -> int:
+        dists = [haversine_km(lat, lng, b["lat"], b["lng"]) for b in self.branches]
+        return int(np.argmin(dists))
+
+    # ------------------------------------------------------------------ customers
+    def _customers(self, conn, counts: dict[str, int]) -> None:
+        kinds = ["retail", "fundi", "contractor", "corporate"]
+        self.customers: list[dict[str, Any]] = []
+        demand = [s["demand"] for s in self.sub_counties]
+        for _ in range(self.n_customers):
+            kind = self.choice_weighted(kinds, [0.50, 0.32, 0.13, 0.05])
+            sc = self.choice_weighted(self.sub_counties, demand)
+            activity = float(self.rng.lognormal(0, 0.9)) * {"retail": 1, "fundi": 2.2, "contractor": 3,
+                                                            "corporate": 2}[kind]
+            self.customers.append(self._new_customer(kind, sc, activity))
+        counts["customers_regular"] = len(self.customers)
+
+    def _new_customer(self, kind: str, sc: dict[str, Any], activity: float) -> dict[str, Any]:
+        first, last = self.rng.choice(FIRST_NAMES), self.rng.choice(LAST_NAMES)
+        name = f"{first} {last}"
+        if kind == "corporate":
+            name = f"{last} {self.rng.choice(COMPANY_SUFFIXES)}"
+        jitter = 0.02 if sc["urban"] else 0.08
+        devices = [self.code(16, "fp_") for _ in range(int(self.rng.integers(1, 3)))]
+        return {"id": self.uid(), "kind": kind, "sc": sc, "name": name, "phone": self.phone(),
+                "email": f"{first.lower()}.{last.lower()}{self.rng.integers(1, 9999)}@example.co.ke"
+                if self.rng.random() < 0.4 else None,
+                "activity": activity, "devices": devices, "address_id": None,
+                "addr_lat": sc["lat"] + float(self.rng.normal(0, jitter)),
+                "addr_lng": sc["lng"] + float(self.rng.normal(0, jitter)),
+                "created_at": None, "order_times": []}
+
+    # ------------------------------------------------------------------ orders
+    def _order_days(self, n: int) -> np.ndarray:
+        weights = []
+        for d in range(self.days):
+            day = self.start + timedelta(days=d)
+            weights.append(MONTH_FACTOR[day.month] * WEEKDAY_FACTOR[day.weekday()] * (1 + 0.4 * d / self.days))
+        w = np.asarray(weights)
+        return self.rng.choice(self.days, size=n, p=w / w.sum())
+
+    def _compose_basket(self, kind: str, ts: datetime, fraud: bool) -> dict[int, int]:
+        basket: dict[int, int] = {}
+        if fraud and self.rng.random() < 0.7:
+            pool = ["WH-LZ-DU", "WH-LZ-AD", "PMP-SF", "PMP-BH", "TAP-SM", "TAP-BM", "TL-PPRW", "VAL-PRV"]
+            for sku in self.rng.choice(pool, size=int(self.rng.integers(1, 4)), replace=False):
+                basket[self.prod_by_sku[str(sku)]] = int(self.rng.integers(2, 7))
+            return basket
+        prefs = BUNDLE_PREFERENCE[kind]
+        names = list(prefs)
+        weights = [prefs[n] * BUNDLE_SEASONAL.get(n, {}).get(ts.month, 1.0) for n in names]
+        n_bundles = int(self.rng.choice([0, 1, 2], p=[0.06, 0.74, 0.20]))
+        chosen = set()
+        for _ in range(n_bundles):
+            chosen.add(self.choice_weighted(names, weights))
+        qty_factor = KIND_QTY_FACTOR[kind]
+        for bundle in chosen:
+            anchors, extras = BUNDLES[bundle]
+            items = [str(self.rng.choice(anchors))] + [sku for sku, p in extras if self.rng.random() < p]
+            for sku in items:
+                basket.setdefault(self.prod_by_sku[sku], 0)
+        for _ in range(int(self.rng.choice([0, 1, 2], p=[0.55, 0.33, 0.12])) + (1 if n_bundles == 0 else 0)):
+            basket.setdefault(int(self.rng.integers(0, len(self.products))), 0)
+        for p_idx in basket:
+            q_class = self.products[p_idx]["spec"].qty_class
+            base = {"pipe": self.rng.integers(1, 5), "fitting": self.rng.integers(2, 11),
+                    "consumable": self.rng.integers(1, 4), "unit": self.rng.integers(1, 3),
+                    "bulky": 1}[q_class]
+            factor = qty_factor if q_class in ("pipe", "fitting", "consumable") else max(1.0, qty_factor / 2.5)
+            basket[p_idx] = max(1, int(round(float(base) * factor * float(self.rng.uniform(0.7, 1.3)))))
+        return basket
+
+    def _realised_price(self, p_idx: int, b_idx: int, ts: datetime, qty: int, kind: str) -> float:
+        spec = self.products[p_idx]["spec"]
+        week = min((ts - self.start).days // 7, self.n_weeks - 1)
+        stock = self.stock[b_idx, p_idx, week]
+        scarcity = 1.0 / (1.0 + stock / 5.0)
+        season = MONTH_FACTOR[ts.month] * (1.5 if ts.month in spec.peak_months else 1.0)
+        diesel, _ = self.diesel_at(ts)
+        mult = 1.0 + 0.12 * scarcity + 0.08 * (season - 1.0) + 0.35 * (diesel / 170.0 - 1.0)
+        if qty >= 25:
+            mult -= 0.08
+        elif qty >= 10:
+            mult -= 0.05
+        if kind == "contractor":
+            mult -= 0.02
+        mult += float(self.rng.normal(0, 0.012))
+        mult = float(np.clip(mult, 0.88, 1.25))
