@@ -248,3 +248,253 @@ LANGUAGE sql SET search_path = marion, public AS $$
         ON CONFLICT (product_id, branch_id, snapshot_date)
         DO UPDATE SET quantity_on_hand = EXCLUDED.quantity_on_hand
         RETURNING 1
+    )
+    SELECT count(*)::integer FROM ins;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Customers
+-- -----------------------------------------------------------------------------
+CREATE TABLE customers (
+    id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    phone_e164              text NOT NULL UNIQUE CHECK (phone_e164 ~ '^\+254[17][0-9]{8}$'),
+    email                   citext UNIQUE,
+    full_name               text NOT NULL,
+    kind                    customer_type NOT NULL DEFAULT 'retail',
+    kra_pin                 text CHECK (kra_pin IS NULL OR kra_pin ~ '^[AP][0-9]{9}[A-Z]$'),
+    default_sub_county_id   integer REFERENCES sub_counties(id),
+    marketing_opt_in        boolean NOT NULL DEFAULT false,
+    created_at              timestamptz NOT NULL DEFAULT now(),
+    updated_at              timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER customers_touch BEFORE UPDATE ON customers
+    FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+
+CREATE TABLE customer_addresses (
+    id              bigserial PRIMARY KEY,
+    customer_id     uuid NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    sub_county_id   integer NOT NULL REFERENCES sub_counties(id),
+    label           text NOT NULL DEFAULT 'Site',
+    address_line    text NOT NULL,
+    landmark        text,
+    lat             double precision,
+    lng             double precision,
+    is_default      boolean NOT NULL DEFAULT false,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX customer_addresses_customer_idx ON customer_addresses (customer_id);
+CREATE UNIQUE INDEX customer_addresses_one_default ON customer_addresses (customer_id) WHERE is_default;
+
+-- Online accounts. A customer row exists for every buyer (guest checkout upserts by phone);
+-- a credentials row turns it into an account. Kept in sync with api/services/accounts.py ENSURE_SQL.
+CREATE TABLE IF NOT EXISTS customer_credentials (
+    customer_id         uuid PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
+    password_hash       text NOT NULL,
+    failed_attempts     integer NOT NULL DEFAULT 0,
+    locked_until        timestamptz,
+    last_login_at       timestamptz,
+    password_changed_at timestamptz NOT NULL DEFAULT now(),
+    created_at          timestamptz NOT NULL DEFAULT now()
+);
+
+-- Flash sales, verified-buyer reviews and back-in-stock alerts. Kept in sync with
+-- api/services/engagement.py ENSURE_SQL (which also adds order_items.flash_sale_id to older databases).
+CREATE TABLE IF NOT EXISTS flash_sales (
+        id              bigserial PRIMARY KEY,
+        product_id      uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        branch_id       integer REFERENCES branches(id),            -- NULL = every branch
+        sale_price_kes  numeric(12,2) NOT NULL CHECK (sale_price_kes > 0),
+        starts_at       timestamptz NOT NULL,
+        ends_at         timestamptz NOT NULL,
+        units_cap       integer CHECK (units_cap > 0),             -- NULL = no limit
+        is_active       boolean NOT NULL DEFAULT true,
+        created_at      timestamptz NOT NULL DEFAULT now(),
+        CHECK (ends_at > starts_at)
+    );
+CREATE INDEX IF NOT EXISTS flash_sales_live_idx ON flash_sales (product_id, ends_at) WHERE is_active;
+CREATE TABLE IF NOT EXISTS product_reviews (
+        id              bigserial PRIMARY KEY,
+        product_id      uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        customer_id     uuid NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+        rating          smallint NOT NULL CHECK (rating BETWEEN 1 AND 5),
+        title           text CHECK (char_length(title) <= 80),
+        body            text CHECK (char_length(body) <= 1500),
+        display_name    text NOT NULL,
+        is_published    boolean NOT NULL DEFAULT true,
+        staff_reply     text CHECK (char_length(staff_reply) <= 1000),
+        created_at      timestamptz NOT NULL DEFAULT now(),
+        updated_at      timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (product_id, customer_id)
+    );
+CREATE INDEX IF NOT EXISTS product_reviews_product_idx ON product_reviews (product_id) WHERE is_published;
+CREATE TABLE IF NOT EXISTS stock_alerts (
+        id              bigserial PRIMARY KEY,
+        product_id      uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        branch_id       integer NOT NULL REFERENCES branches(id),
+        phone_e164      text NOT NULL,
+        customer_id     uuid REFERENCES customers(id) ON DELETE SET NULL,
+        created_at      timestamptz NOT NULL DEFAULT now(),
+        notified_at     timestamptz
+    );
+CREATE UNIQUE INDEX IF NOT EXISTS stock_alerts_open_uq
+        ON stock_alerts (product_id, branch_id, phone_e164) WHERE notified_at IS NULL;
+
+-- -----------------------------------------------------------------------------
+-- Telemetry: user events (clickstream + spatial)
+-- -----------------------------------------------------------------------------
+CREATE TABLE user_events (
+    id              bigserial PRIMARY KEY,
+    session_id      uuid NOT NULL,
+    customer_id     uuid REFERENCES customers(id) ON DELETE SET NULL,
+    product_id      uuid REFERENCES products(id) ON DELETE SET NULL,
+    kind            event_type NOT NULL,
+    search_query    text,
+    ip_address      inet,
+    geo_lat         double precision,
+    geo_lng         double precision,
+    user_agent      text,
+    properties      jsonb NOT NULL DEFAULT '{}'::jsonb,
+    occurred_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX user_events_time_brin    ON user_events USING brin (occurred_at);
+CREATE INDEX user_events_product_idx  ON user_events (product_id, kind) WHERE product_id IS NOT NULL;
+CREATE INDEX user_events_views_idx    ON user_events (product_id, occurred_at) WHERE kind = 'product_view';
+CREATE INDEX user_events_customer_idx ON user_events (customer_id, occurred_at DESC) WHERE customer_id IS NOT NULL;
+CREATE INDEX user_events_search_trgm  ON user_events USING gin (lower(search_query) gin_trgm_ops) WHERE kind = 'search';
+
+-- -----------------------------------------------------------------------------
+-- Market signals
+-- -----------------------------------------------------------------------------
+-- Monthly EPRA-style pump prices (KES/litre), per pricing region.
+CREATE TABLE fuel_price_index (
+    id                  serial PRIMARY KEY,
+    region              text NOT NULL DEFAULT 'Nairobi',
+    effective_from      date NOT NULL,
+    diesel_kes_per_l    numeric(7,2) NOT NULL CHECK (diesel_kes_per_l > 0),
+    petrol_kes_per_l    numeric(7,2) NOT NULL CHECK (petrol_kes_per_l > 0),
+    UNIQUE (region, effective_from)
+);
+
+-- -----------------------------------------------------------------------------
+-- Orders, payments, deliveries, returns
+-- -----------------------------------------------------------------------------
+CREATE SEQUENCE order_number_seq START 100001;
+
+CREATE TABLE orders (
+    id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_number            text NOT NULL UNIQUE DEFAULT ('MPS-' || nextval('order_number_seq')),
+    customer_id             uuid NOT NULL REFERENCES customers(id),
+    fulfillment_branch_id   integer NOT NULL REFERENCES branches(id),
+    delivery_address_id     bigint REFERENCES customer_addresses(id),
+    delivery_sub_county_id  integer REFERENCES sub_counties(id),   -- NULL => branch pickup
+    channel                 order_channel NOT NULL DEFAULT 'web',
+    status                  order_status NOT NULL DEFAULT 'pending',
+    subtotal_kes            numeric(12,2) NOT NULL DEFAULT 0 CHECK (subtotal_kes >= 0),
+    delivery_fee_kes        numeric(12,2) NOT NULL DEFAULT 0 CHECK (delivery_fee_kes >= 0),
+    discount_kes            numeric(12,2) NOT NULL DEFAULT 0 CHECK (discount_kes >= 0),
+    total_kes               numeric(12,2) GENERATED ALWAYS AS (subtotal_kes + delivery_fee_kes - discount_kes) STORED,
+    total_weight_kg         numeric(10,3) NOT NULL DEFAULT 0,
+    client_ip               inet,
+    ip_geo_lat              double precision,
+    ip_geo_lng              double precision,
+    device_fingerprint      text,
+    fraud_score             numeric(5,4) CHECK (fraud_score BETWEEN 0 AND 1),
+    fraud_model_id          integer,
+    whatsapp_payload        jsonb,
+    reservation_expires_at  timestamptz,          -- unpaid orders release reserved stock after this
+    status_reason           text,                 -- e.g. why an order is held_for_review
+    placed_at               timestamptz NOT NULL DEFAULT now(),
+    paid_at                 timestamptz,
+    updated_at              timestamptz NOT NULL DEFAULT now(),
+    CHECK (discount_kes <= subtotal_kes + delivery_fee_kes)
+);
+CREATE INDEX orders_customer_idx ON orders (customer_id, placed_at DESC);
+CREATE INDEX orders_status_idx   ON orders (status, placed_at DESC);
+CREATE INDEX orders_placed_brin  ON orders USING brin (placed_at);
+CREATE INDEX orders_device_idx   ON orders (device_fingerprint) WHERE device_fingerprint IS NOT NULL;
+CREATE INDEX orders_reservation_idx ON orders (reservation_expires_at) WHERE status = 'awaiting_payment';
+CREATE TRIGGER orders_touch BEFORE UPDATE ON orders
+    FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+
+CREATE TABLE order_items (
+    order_id            uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    line_no             smallint NOT NULL,
+    product_id          uuid NOT NULL REFERENCES products(id),
+    quantity            integer NOT NULL CHECK (quantity > 0),
+    base_price_kes      numeric(12,2) NOT NULL CHECK (base_price_kes > 0),  -- catalogue price at order time
+    unit_price_kes      numeric(12,2) NOT NULL CHECK (unit_price_kes > 0),  -- realised price charged
+    line_total_kes      numeric(14,2) GENERATED ALWAYS AS (quantity * unit_price_kes) STORED,
+    pricing_model_id    integer,
+    flash_sale_id       bigint REFERENCES flash_sales(id),                  -- set when a flash sale priced the line
+    PRIMARY KEY (order_id, line_no)
+);
+CREATE INDEX order_items_product_idx ON order_items (product_id);
+CREATE INDEX order_items_flash_idx ON order_items (flash_sale_id) WHERE flash_sale_id IS NOT NULL;
+
+CREATE TABLE payments (
+    id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id                uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    method                  payment_method NOT NULL,
+    status                  payment_status NOT NULL DEFAULT 'initiated',
+    amount_kes              numeric(12,2) NOT NULL CHECK (amount_kes > 0),
+    payer_phone_e164        text CHECK (payer_phone_e164 ~ '^\+254[17][0-9]{8}$'),
+    merchant_request_id     text,
+    checkout_request_id     text UNIQUE,
+    mpesa_receipt_number    text UNIQUE,
+    result_code             integer,
+    result_desc             text,
+    initiated_at            timestamptz NOT NULL DEFAULT now(),
+    completed_at            timestamptz
+);
+CREATE INDEX payments_order_idx ON payments (order_id);
+CREATE INDEX payments_phone_time_idx ON payments (payer_phone_e164, initiated_at DESC);
+
+-- Raw, append-only Daraja callback log (idempotent processing keyed on checkout_request_id)
+CREATE TABLE mpesa_callbacks (
+    id                  bigserial PRIMARY KEY,
+    checkout_request_id text NOT NULL,
+    payload             jsonb NOT NULL,
+    source_ip           inet,
+    received_at         timestamptz NOT NULL DEFAULT now(),
+    processed_at        timestamptz,
+    processing_error    text
+);
+CREATE INDEX mpesa_callbacks_checkout_idx ON mpesa_callbacks (checkout_request_id);
+CREATE INDEX mpesa_callbacks_unprocessed_idx ON mpesa_callbacks (received_at) WHERE processed_at IS NULL;
+
+CREATE TABLE deliveries (
+    id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id                uuid NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+    origin_branch_id        integer NOT NULL REFERENCES branches(id),
+    destination_sub_county_id integer NOT NULL REFERENCES sub_counties(id),
+    distance_km             numeric(8,2) NOT NULL CHECK (distance_km >= 0),
+    package_weight_kg       numeric(10,3) NOT NULL CHECK (package_weight_kg > 0),
+    package_volume_cm3      numeric(14,2) NOT NULL CHECK (package_volume_cm3 > 0),
+    fuel_index_id           integer REFERENCES fuel_price_index(id),
+    vehicle_class           text NOT NULL CHECK (vehicle_class IN ('motorbike', 'tuktuk', 'pickup', 'lorry')),
+    quoted_fee_kes          numeric(10,2) NOT NULL CHECK (quoted_fee_kes >= 0),
+    actual_cost_kes         numeric(10,2) CHECK (actual_cost_kes >= 0),
+    dispatched_at           timestamptz,
+    delivered_at            timestamptz,
+    CHECK (delivered_at IS NULL OR dispatched_at IS NOT NULL AND delivered_at >= dispatched_at)
+);
+CREATE INDEX deliveries_destination_idx ON deliveries (destination_sub_county_id, dispatched_at);
+
+CREATE TABLE returns (
+    id              bigserial PRIMARY KEY,
+    order_id        uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id      uuid NOT NULL REFERENCES products(id),
+    quantity        integer NOT NULL CHECK (quantity > 0),
+    reason          text NOT NULL CHECK (reason IN ('defective', 'wrong_size', 'wrong_item', 'not_needed', 'damaged_in_transit')),
+    refund_kes      numeric(12,2) NOT NULL DEFAULT 0,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX returns_product_idx ON returns (product_id);
+
+-- Ground-truth fraud labels from chargebacks / manual review (classification target)
+CREATE TABLE fraud_labels (
+    order_id    uuid PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    is_fraud    boolean NOT NULL,
+    source      text NOT NULL CHECK (source IN ('chargeback', 'manual_review', 'mpesa_reversal', 'confirmed_legit')),
+    notes       text,
+    labeled_at  timestamptz NOT NULL DEFAULT now()
