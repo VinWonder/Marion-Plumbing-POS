@@ -248,3 +248,209 @@ async function buyAgain(order, button) {
       type: added ? "ok" : "warn", action: added ? { label: "View cart", onClick: () => { location.hash = "#/cart"; } } : undefined });
   } catch (err) {
     toast(errorMessage(err), { type: "err" });
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function bindReorder(root, orders) {
+  root.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-reorder]");
+    if (!btn) return;
+    const o = orders.find((x) => x.order_number === btn.dataset.reorder);
+    if (o) buyAgain(o, btn);
+  });
+}
+
+async function overview(main, signal) {
+  const [me, orders, addresses] = await Promise.all([api.me({ signal }), api.myOrders({ signal }), api.myAddresses({ signal })]);
+  state.updateCustomer(me);
+  const open = orders.filter((o) => ["awaiting_payment", "paid", "processing", "dispatched", "held_for_review", "pending"].includes(o.status));
+  mount(main, html`
+    <div class="page-title mt-0"><div><h1>Hello, ${me.full_name.split(" ")[0]}</h1>
+      <div class="sub">Member since ${new Date(me.created_at).toLocaleDateString("en-KE", { month: "long", year: "numeric" })}</div></div>
+      <a class="btn-pill" href="#/products">Shop products <i class="bi bi-arrow-right"></i></a></div>
+    <div class="acc-stats">
+      <div><i class="bi bi-receipt"></i><strong>${me.order_count}</strong><span>${me.order_count === 1 ? "Order" : "Orders"}</span></div>
+      <div><i class="bi bi-hourglass-split"></i><strong>${open.length}</strong><span>In progress</span></div>
+      <div><i class="bi bi-cash-stack"></i><strong class="kes">${kes(me.total_spent_kes)}</strong><span>Paid to date</span></div>
+      <div><i class="bi bi-person-badge"></i><strong>${KIND_LABEL[me.kind] || me.kind}</strong><span>Price tier</span></div>
+    </div>
+    <div class="sec-head mt-4"><h2>Recent orders</h2>${orders.length ? html`<a href="#/account/orders">All orders <i class="bi bi-arrow-right"></i></a>` : ""}</div>
+    <div class="order-list" id="ovOrders">${orders.length ? orders.slice(0, 3).map(orderCard)
+      : html`<div class="panel empty-inline"><i class="bi bi-bag"></i><div><strong>No orders yet</strong>
+          <p class="muted mb-0">Orders you place with ${prettyPhone(me.phone)} will show here.</p></div>
+          <a class="btn-pill sm ms-auto" href="#/products">Start shopping</a></div>`}</div>
+    <div class="acc-cols mt-4">
+      <div class="panel p-4"><h3 class="h6 fw-bold mb-3"><i class="bi bi-geo-alt"></i> Recent delivery addresses</h3>
+        ${addresses.length ? html`<ul class="addr-list">${addresses.map((a) => html`<li><strong>${a.address_line}</strong>
+            <span class="muted">${a.area}${a.landmark ? ` · near ${a.landmark}` : ""}</span></li>`)}</ul>
+          <p class="small muted mb-0">Your latest address is filled in at checkout.</p>`
+          : html`<p class="muted mb-0">Addresses from your delivery orders will appear here.</p>`}</div>
+      <div class="panel p-4"><h3 class="h6 fw-bold mb-3"><i class="bi bi-lightning-charge"></i> Shortcuts</h3>
+        <div class="acc-links"><a href="#/saved"><i class="bi bi-heart"></i> Saved for later</a>
+          <a href="#/service"><i class="bi bi-person-gear"></i> Book a plumber</a>
+          <a href="#/branches"><i class="bi bi-shop"></i> Branches &amp; directions</a>
+          <a href="#/account/details"><i class="bi bi-pencil"></i> Edit my details</a></div></div>
+    </div>`);
+  bindReorder(main, orders);
+}
+
+async function ordersSection(main, signal) {
+  const [orders, me] = await Promise.all([api.myOrders({ signal }), api.me({ signal })]);
+  state.updateCustomer(me);
+  const FILTERS = [["all", "All"], ["open", "In progress"], ["done", "Completed"], ["bad", "Cancelled"]];
+  const group = (o) => (STATUS_TONE[o.status] === "bad" ? "bad" : ["delivered", "completed"].includes(o.status) ? "done" : "open");
+  let filter = "all";
+  const draw = () => {
+    const list = orders.filter((o) => filter === "all" || group(o) === filter);
+    mount(main, html`
+      <div class="page-title mt-0"><div><h1>Orders</h1><div class="sub">${orders.length < me.order_count ? `Latest ${orders.length} of ${me.order_count} orders` : plural(orders.length, "order")}
+        placed with ${prettyPhone(me.phone)}</div></div></div>
+      <div class="chip-list d-flex mb-3">${FILTERS.map(([k, label]) => html`<button class="chip ${k === filter ? "active" : ""}" data-filter="${k}">${label}
+        <small>${k === "all" ? orders.length : orders.filter((o) => group(o) === k).length}</small></button>`)}</div>
+      <div class="order-list">${list.length ? list.map(orderCard)
+        : html`<div class="panel empty-inline"><i class="bi bi-receipt"></i><div><strong>Nothing here</strong>
+            <p class="muted mb-0">${orders.length ? "No orders match this filter." : "You haven't ordered with this number yet."}</p></div></div>`}</div>`);
+  };
+  draw();
+  main.addEventListener("click", (e) => {
+    const f = e.target.closest("[data-filter]");
+    if (f) { filter = f.dataset.filter; draw(); }
+  });
+  bindReorder(main, orders);
+}
+
+async function detailsSection(main, signal) {
+  const [me, counties] = await Promise.all([api.me({ signal }), getLocations().catch(() => [])]);
+  state.updateCustomer(me);
+  const countyOf = (scId) => counties.find((c) => c.sub_counties.some((s) => s.id === scId))?.county_id || "";
+  const areas = (countyId, selected) => html`<option value="">No default</option>${(counties.find((c) => c.county_id === Number(countyId))?.sub_counties || [])
+    .map((s) => html`<option value="${s.id}" ${s.id === selected ? "selected" : ""}>${s.name}</option>`)}`;
+  const cId = countyOf(me.default_sub_county_id);
+  mount(main, html`
+    <div class="page-title mt-0"><div><h1>My details</h1><div class="sub">Used to fill in checkout and on your receipts.</div></div></div>
+    <form class="panel p-4 acc-form" id="detailsForm" novalidate>
+      <div class="row g-3">
+        <div class="col-md-6"><label class="form-label" for="dName">Full name</label>
+          <input class="form-control" id="dName" name="full_name" autocomplete="name" value="${me.full_name}" required>
+          <div class="invalid-feedback" data-err="full_name"></div></div>
+        <div class="col-md-6"><label class="form-label" for="dPhone">Phone number</label>
+          <input class="form-control" id="dPhone" value="${prettyPhone(me.phone)}" disabled>
+          <div class="form-text">Your phone number is your sign-in. Ask a branch to change it.</div></div>
+        <div class="col-12"><label class="form-label" for="dEmail">Email <span class="muted fw-normal">(optional)</span></label>
+          <input class="form-control" id="dEmail" name="email" type="email" autocomplete="email" value="${me.email || ""}">
+          <div class="invalid-feedback" data-err="email"></div></div>
+        <div class="col-md-6"><label class="form-label" for="dCounty">Usual delivery county</label>
+          <select class="form-select" id="dCounty"><option value="">Select county…</option>
+            ${counties.map((c) => html`<option value="${c.county_id}" ${c.county_id === cId ? "selected" : ""}>${c.county}</option>`)}</select></div>
+        <div class="col-md-6"><label class="form-label" for="dArea">Usual delivery area</label>
+          <select class="form-select" id="dArea" name="default_sub_county_id">${areas(cId, me.default_sub_county_id)}</select></div>
+        <div class="col-12"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="dMkt" name="marketing_opt_in" ${me.marketing_opt_in ? "checked" : ""}>
+          <label class="form-check-label" for="dMkt">Send me bulk deals and new stock by SMS or email</label></div></div>
+        <div class="col-12"><div class="trade-note"><i class="bi bi-person-badge"></i><div><strong>Price tier: ${KIND_LABEL[me.kind] || me.kind}</strong>
+          <span>${me.kind === "retail" ? "Fundis and contractors can get trade pricing. Ask your branch to verify your account."
+            : "Your trade prices apply automatically in the cart and at checkout."}</span></div></div></div>
+      </div>
+      <div class="d-flex gap-2 mt-4"><button class="btn-pill" type="submit" id="dSave">Save changes</button>
+        <a class="btn-pill-outline" href="#/account">Cancel</a></div>
+    </form>`);
+  const form = main.querySelector("#detailsForm");
+  form.querySelector("#dCounty").addEventListener("change", (e) => mount(form.querySelector("#dArea"), areas(e.target.value, null)));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const setErr = (name, msg) => {
+      const box = form.querySelector(`[data-err="${name}"]`);
+      if (box) box.textContent = msg || "";
+      form.elements[name]?.classList.toggle("is-invalid", Boolean(msg));
+    };
+    setErr("full_name", ""); setErr("email", "");
+    const name = form.elements.full_name.value.trim();
+    const email = form.elements.email.value.trim();
+    if (name.length < 2) return setErr("full_name", "Enter your name");
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return setErr("email", "Check the email address");
+    const btn = form.querySelector("#dSave");
+    btn.disabled = true;
+    try {
+      const updated = await api.updateMe({ full_name: name, email: email || null,
+        default_sub_county_id: Number(form.elements.default_sub_county_id.value) || null,
+        marketing_opt_in: form.elements.marketing_opt_in.checked });
+      state.updateCustomer(updated);
+      state.customer = { ...state.customer, name: updated.full_name, email: updated.email || "",
+        subCountyId: updated.default_sub_county_id || state.customer.subCountyId };
+      document.getElementById("accName").textContent = updated.full_name;
+      toast("Your details are saved.", { type: "ok" });
+    } catch (err) {
+      if (err.code === "email_taken") setErr("email", err.message);
+      else toast(errorMessage(err), { type: "err" });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+async function securitySection(main) {
+  mount(main, html`
+    <div class="page-title mt-0"><div><h1>Password &amp; sign out</h1><div class="sub">Changing your password signs you out on every other device.</div></div></div>
+    <form class="panel p-4 acc-form" id="pwForm" novalidate>
+      <div class="row g-3">
+        <div class="col-12"><label class="form-label" for="pCur">Current password</label>
+          <input class="form-control" id="pCur" name="current_password" type="password" autocomplete="current-password" required>
+          <div class="invalid-feedback" data-err="current_password"></div></div>
+        <div class="col-md-6"><label class="form-label" for="pNew">New password</label>
+          <input class="form-control" id="pNew" name="new_password" type="password" autocomplete="new-password" minlength="8" placeholder="At least 8 characters" required>
+          <div class="invalid-feedback" data-err="new_password"></div></div>
+        <div class="col-md-6"><label class="form-label" for="pNew2">Repeat new password</label>
+          <input class="form-control" id="pNew2" name="repeat" type="password" autocomplete="new-password" required>
+          <div class="invalid-feedback" data-err="repeat"></div></div>
+      </div>
+      <button class="btn-pill mt-4" type="submit" id="pSave">Change password</button>
+    </form>
+    <div class="panel p-4 mt-3 d-flex flex-wrap align-items-center gap-3">
+      <div class="me-auto"><strong>Sign out on this device</strong><div class="muted small">Your cart and saved items stay on this device.</div></div>
+      <button class="btn-pill-dark" data-signout-main><i class="bi bi-box-arrow-right"></i> Sign out</button></div>`);
+  main.querySelector("[data-signout-main]").addEventListener("click", signOut);
+  const form = main.querySelector("#pwForm");
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const setErr = (name, msg) => {
+      const box = form.querySelector(`[data-err="${name}"]`);
+      if (box) box.textContent = msg || "";
+      form.elements[name]?.classList.toggle("is-invalid", Boolean(msg));
+    };
+    ["current_password", "new_password", "repeat"].forEach((n) => setErr(n, ""));
+    const cur = form.elements.current_password.value;
+    const next = form.elements.new_password.value;
+    if (!cur) return setErr("current_password", "Enter your current password");
+    if (next.length < 8) return setErr("new_password", "Use at least 8 characters");
+    if (next !== form.elements.repeat.value) return setErr("repeat", "The passwords don't match");
+    const btn = form.querySelector("#pSave");
+    btn.disabled = true;
+    try {
+      state.signIn(await api.changePassword(cur, next));
+      form.reset();
+      toast("Password changed. Other devices are signed out.", { type: "ok" });
+    } catch (err) {
+      if (err.code === "wrong_password") setErr("current_password", err.message);
+      else toast(errorMessage(err), { type: "err" });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+/** Header account button: "Sign in / Account" or "Hello, Name / Account". */
+export function initAccountButton() {
+  const btn = document.getElementById("accountBtn");
+  const sync = (session, reason) => {
+    const c = session?.customer || state.session?.customer;
+    btn.href = c ? "#/account" : "#/account/sign-in";
+    mount(btn, html`<i class="bi bi-person-circle"></i><span class="hdr-two d-none d-xl-flex">
+      <small>${c ? `Hello, ${c.full_name.split(" ")[0]}` : "Sign in"}</small><strong>Account</strong></span>`);
+    btn.title = c ? "My account" : "Sign in or create an account";
+    if (reason === "expired") toast("Your session ended. Please sign in again.", { type: "warn" });
+  };
+  on("session", sync);
+  sync(state.session);
+}
+
