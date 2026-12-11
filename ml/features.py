@@ -498,3 +498,52 @@ def build_segment_features() -> tuple[pd.DataFrame, FeatureSpec]:
 
     sales["week"] = sales["day"].dt.to_period("W")
     weekly = sales.groupby(["product_id", "week"]).agg(units=("quantity", "sum"), multiplier=("multiplier", "mean"))
+    elasticity = weekly.groupby(level=0).apply(lambda g: _price_elasticity(g.reset_index(drop=True)))
+
+    df = (products.set_index("product_id")
+          .join(agg).join(events.set_index("product_id")).join(returns.set_index("product_id"))
+          .join(recent.rename("units_90d")).join(previous.rename("units_prev_90d"))
+          .join(seasonality.rename("seasonality_cv")).join(elasticity.rename("price_elasticity")))
+    fill_zero = ["orders", "units", "lines", "revenue", "views", "carts", "returned_units", "units_90d",
+                 "units_prev_90d", "seasonality_cv", "price_elasticity"]
+    df[fill_zero] = df[fill_zero].fillna(0)
+
+    df["log_views"] = np.log1p(df["views"])
+    df["view_to_purchase_ratio"] = df["orders"] / df["views"].clip(lower=1)
+    df["cart_rate"] = df["carts"] / df["views"].clip(lower=1)
+    df["log_units_per_line"] = np.log1p(df["units"] / df["lines"].clip(lower=1))
+    df["return_rate"] = df["returned_units"] / df["units"].clip(lower=1)
+    df["log_velocity_90d"] = np.log1p(df["units_90d"] / 90)
+    df["trend_90d"] = np.log((df["units_90d"] + 1) / (df["units_prev_90d"] + 1))
+    df["log_base_price"] = np.log(df["base_price_kes"])
+    return df.reset_index(), SEGMENT_SPEC
+
+
+# ----------------------------------------------------------------------------- orchestration
+def save_frame(df: pd.DataFrame, name: str) -> Path:
+    settings.feature_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        import pyarrow  # noqa: F401
+        path = settings.feature_dir / f"{name}.parquet"
+        df.to_parquet(path, index=False)
+    except ImportError:
+        path = settings.feature_dir / f"{name}.csv"
+        df.to_csv(path, index=False)
+    return path
+
+
+def build_all(save: bool = True) -> dict[str, tuple[pd.DataFrame, FeatureSpec | None]]:
+    datasets: dict[str, tuple[pd.DataFrame, FeatureSpec | None]] = {
+        "delivery_cost": build_delivery_features(),
+        "dynamic_pricing": build_pricing_features(),
+        "fraud": build_fraud_features(),
+        "lead_scoring": build_lead_features(),
+        "product_segments": build_segment_features(),
+    }
+    baskets, _ = build_baskets()
+    datasets["fundi_baskets"] = (baskets.reset_index() if not baskets.empty else baskets, None)
+    if save:
+        for name, (frame, _spec) in datasets.items():
+            if not frame.empty:
+                save_frame(frame, name)
+    return datasets
