@@ -248,3 +248,218 @@ class Customer(models.Model):
         permissions = [("reset_customer_password", "Can reset a customer's online password")]
 
     def __str__(self) -> str:
+        return f"{self.full_name} ({self.phone_e164})"
+
+
+class CustomerCredential(models.Model):
+    customer = models.OneToOneField(Customer, models.DO_NOTHING, primary_key=True, related_name="credential")
+    failed_attempts = models.IntegerField()
+    locked_until = models.DateTimeField(null=True)
+    last_login_at = models.DateTimeField(null=True)
+    created_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = "customer_credentials"
+
+
+class CustomerAddress(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    customer = models.ForeignKey(Customer, models.DO_NOTHING, related_name="addresses")
+    sub_county = models.ForeignKey(SubCounty, models.DO_NOTHING)
+    label = models.TextField()
+    address_line = models.TextField()
+    landmark = models.TextField(null=True)
+
+    class Meta:
+        managed = False
+        db_table = "customer_addresses"
+
+    def __str__(self) -> str:
+        return f"{self.address_line}, {self.sub_county.name}" + (f" (near {self.landmark})" if self.landmark else "")
+
+
+# ----------------------------------------------------------------------------- orders
+class Order(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order_number = models.TextField(unique=True)
+    customer = models.ForeignKey(Customer, models.DO_NOTHING, related_name="orders")
+    fulfillment_branch = models.ForeignKey(Branch, models.DO_NOTHING, verbose_name="branch")
+    delivery_address = models.ForeignKey(CustomerAddress, models.DO_NOTHING, null=True)
+    delivery_sub_county = models.ForeignKey(SubCounty, models.DO_NOTHING, null=True, verbose_name="delivery area")
+    channel = models.CharField(max_length=20, choices=Channel.choices)
+    status = models.CharField(max_length=30, choices=OrderStatus.choices)
+    subtotal_kes = models.DecimalField("subtotal", max_digits=12, decimal_places=2)
+    delivery_fee_kes = models.DecimalField("delivery fee", max_digits=12, decimal_places=2)
+    discount_kes = models.DecimalField("discount", max_digits=12, decimal_places=2)
+    total_kes = models.GeneratedField(expression=F("subtotal_kes") + F("delivery_fee_kes") - F("discount_kes"),
+                                      output_field=models.DecimalField(max_digits=12, decimal_places=2),
+                                      db_persist=True, verbose_name="total")
+    total_weight_kg = models.DecimalField("weight (kg)", max_digits=10, decimal_places=3)
+    fraud_score = models.DecimalField("fraud risk", max_digits=5, decimal_places=4, null=True)
+    status_reason = models.TextField("note", null=True, blank=True)
+    reservation_expires_at = models.DateTimeField("stock held until", null=True)
+    placed_at = models.DateTimeField()
+    paid_at = models.DateTimeField(null=True)
+    updated_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = "orders"
+        ordering = ["-placed_at"]
+        permissions = [("review_order", "Can approve or reject orders held for fraud review"),
+                       ("refund_order", "Can refund paid orders")]
+
+    def __str__(self) -> str:
+        return self.order_number
+
+    @property
+    def is_delivery(self) -> bool:
+        return self.delivery_sub_county_id is not None
+
+
+class Payment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.ForeignKey(Order, models.DO_NOTHING, related_name="payments")
+    method = models.TextField()
+    status = models.TextField()
+    amount_kes = models.DecimalField("amount", max_digits=12, decimal_places=2)
+    payer_phone_e164 = models.TextField("payer", null=True)
+    mpesa_receipt_number = models.TextField("M-Pesa receipt", null=True)
+    result_desc = models.TextField("result", null=True)
+    initiated_at = models.DateTimeField()
+    completed_at = models.DateTimeField(null=True)
+
+    class Meta:
+        managed = False
+        db_table = "payments"
+        ordering = ["initiated_at"]
+
+    def __str__(self) -> str:
+        return f"{self.method} {self.status} KES {self.amount_kes:,.0f}"
+
+
+class Delivery(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.OneToOneField(Order, models.DO_NOTHING, related_name="delivery")
+    origin_branch = models.ForeignKey(Branch, models.DO_NOTHING)
+    destination_sub_county = models.ForeignKey(SubCounty, models.DO_NOTHING, verbose_name="destination")
+    distance_km = models.DecimalField(max_digits=8, decimal_places=2)
+    vehicle_class = models.TextField("vehicle")
+    quoted_fee_kes = models.DecimalField("fee charged", max_digits=10, decimal_places=2)
+    actual_cost_kes = models.DecimalField("actual cost", max_digits=10, decimal_places=2, null=True, blank=True)
+    dispatched_at = models.DateTimeField(null=True)
+    delivered_at = models.DateTimeField(null=True)
+
+    class Meta:
+        managed = False
+        db_table = "deliveries"
+        verbose_name_plural = "deliveries"
+
+
+# ----------------------------------------------------------------------------- plumber requests
+class QuoteRequest(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    customer = models.ForeignKey(Customer, models.DO_NOTHING, null=True, blank=True)
+    contact_name = models.TextField()
+    contact_phone_e164 = models.TextField("phone")
+    sub_county = models.ForeignKey(SubCounty, models.DO_NOTHING, verbose_name="area")
+    service_type = models.CharField(max_length=30, choices=SERVICE_TYPES)
+    description = models.TextField()
+    estimated_budget_kes = models.DecimalField("budget (KES)", max_digits=12, decimal_places=2, null=True, blank=True)
+    channel = models.CharField(max_length=20, choices=Channel.choices)
+    priority = models.CharField("priority (dispatcher)", max_length=10, choices=Priority.choices, null=True, blank=True,
+                                help_text="Your call. It also teaches the priority model.")
+    predicted_priority = models.CharField("suggested priority", max_length=10, choices=Priority.choices, null=True)
+    priority_score = models.DecimalField(max_digits=5, decimal_places=4, null=True)
+    status = models.CharField(max_length=20, choices=LeadStatus.choices, default=LeadStatus.NEW)
+    created_at = models.DateTimeField()
+    first_response_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "quote_requests"
+        ordering = ["-created_at"]
+        verbose_name = "plumber request"
+
+    def __str__(self) -> str:
+        return f"{self.get_service_type_display()} · {self.contact_name}"
+
+
+# ----------------------------------------------------------------------------- staff (managed by Django)
+class FlashSale(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    product = models.ForeignKey(Product, models.DO_NOTHING, related_name="flash_sales")
+    branch = models.ForeignKey(Branch, models.DO_NOTHING, null=True, blank=True,
+                               help_text="Leave empty to run the sale at every branch")
+    sale_price_kes = models.DecimalField("sale price (KES)", max_digits=12, decimal_places=2)
+    starts_at = models.DateTimeField("starts")
+    ends_at = models.DateTimeField("ends")
+    units_cap = models.PositiveIntegerField("units available", null=True, blank=True,
+                                            help_text="How many units sell at the sale price. Empty = no limit.")
+    is_active = models.BooleanField("switched on", default=True, help_text="Untick to stop the sale early")
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        managed = False
+        db_table = "flash_sales"
+        ordering = ["-starts_at"]
+        verbose_name = "flash sale"
+
+    def __str__(self) -> str:
+        return f"{self.product.sku} flash sale"
+
+
+class ProductReview(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    product = models.ForeignKey(Product, models.DO_NOTHING, related_name="reviews")
+    customer = models.ForeignKey(Customer, models.DO_NOTHING)
+    rating = models.SmallIntegerField()
+    title = models.TextField(null=True, blank=True)
+    body = models.TextField(null=True, blank=True)
+    display_name = models.TextField("shown as")
+    is_published = models.BooleanField("published", default=True)
+    staff_reply = models.TextField("reply from Marion", null=True, blank=True,
+                                   help_text="Shown under the review on the shop. Keep it short and helpful.")
+    created_at = models.DateTimeField(editable=False)
+    updated_at = models.DateTimeField(editable=False)
+
+    class Meta:
+        managed = False
+        db_table = "product_reviews"
+        ordering = ["-created_at"]
+        verbose_name = "review"
+
+    def __str__(self) -> str:
+        return f"{self.rating}★ {self.product.sku}"
+
+
+class StockAlert(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    product = models.ForeignKey(Product, models.DO_NOTHING)
+    branch = models.ForeignKey(Branch, models.DO_NOTHING)
+    phone_e164 = models.TextField("phone")
+    customer = models.ForeignKey(Customer, models.DO_NOTHING, null=True, blank=True)
+    created_at = models.DateTimeField(editable=False)
+    notified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "stock_alerts"
+        ordering = ["created_at"]
+        verbose_name = "back-in-stock request"
+
+    def __str__(self) -> str:
+        return f"{self.product.sku} for {self.phone_e164}"
+
+
+class StaffProfile(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, models.CASCADE, related_name="marion_profile")
+    branch = models.ForeignKey(Branch, models.DO_NOTHING, null=True, blank=True, db_constraint=False,
+                               help_text="Limit this person to one branch's orders and stock. Empty = all branches.")
+
+    class Meta:
+        verbose_name = "branch assignment"
+
+    def __str__(self) -> str:
+        return f"{self.user} @ {self.branch or 'all branches'}"
