@@ -248,3 +248,125 @@ export function segmentedBar(host, { parts, label, valueFormat = full }) {
     };
     block.addEventListener("pointerenter", show); block.addEventListener("pointerleave", () => tip.hide());
     block.addEventListener("focus", show); block.addEventListener("blur", () => tip.hide());
+    bar.appendChild(block);
+  }
+  const legend = el("div", "viz-legend");
+  for (const p of parts) {
+    const item = el("span", "viz-legend-item");
+    const sw = el("span", "viz-swatch"); sw.style.background = p.color;
+    item.appendChild(sw);
+    if (p.icon) { const i = el("i", `bi ${p.icon}`); i.setAttribute("aria-hidden", "true"); item.appendChild(i); }
+    item.appendChild(el("span", "", `${p.label}`));
+    item.appendChild(el("span", "viz-legend-value", valueFormat(p.value)));
+    legend.appendChild(item);
+  }
+  wrap.append(bar, legend);
+  host.appendChild(wrap);
+  // Labels print inside a block only when they fit with padding (measured after layout).
+  requestAnimationFrame(() => {
+    for (const block of bar.children) {
+      const probe = el("span", "viz-seg-label", block.dataset.label);
+      block.appendChild(probe);
+      if (probe.offsetWidth + 16 > block.clientWidth) probe.remove();
+    }
+  });
+}
+
+// ------------------------------------------------------------------- scatter (nearest-point hover)
+export function scatter(host, { points, series, xLabel, yLabel, xFormat = compact, yFormat = compact, label,
+                                 describe }) {
+  const f = frame(host, 300, { t: 16, r: 18, b: 44, l: 56 });
+  const tip = tooltip(host);
+  f.svg.setAttribute("aria-label", label);
+  const xs = points.map((p) => p.x); const ys = points.map((p) => p.y);
+  const xMin = Math.min(0, ...xs); const xTicks = niceTicks(Math.max(...xs, 0) - xMin);
+  const xTop = xMin + xTicks[xTicks.length - 1];
+  const yTicks = niceTicks(Math.max(...ys, 0));
+  const yTop = yTicks[yTicks.length - 1] || 1;
+  const sx = (v) => ((v - xMin) / (xTop - xMin || 1)) * f.iw;
+  const sy = (v) => f.ih - (v / yTop) * f.ih;
+  const g = svgEl("g", {}, f.svg);
+  yAxis(g, f, yTicks, sy, yFormat);
+  for (const t of xTicks) {
+    const x = f.m.l + sx(xMin + t);
+    const lab = svgEl("text", { x, y: f.m.t + f.ih + 18, class: "viz-tick", "text-anchor": "middle" }, g);
+    lab.textContent = xFormat(xMin + t);
+  }
+  const xl = svgEl("text", { x: f.m.l + f.iw / 2, y: f.height - 6, class: "viz-axis-label", "text-anchor": "middle" }, g);
+  xl.textContent = xLabel;
+  const yl = svgEl("text", { x: 12, y: f.m.t + f.ih / 2, class: "viz-axis-label", "text-anchor": "middle",
+                             transform: `rotate(-90 12 ${f.m.t + f.ih / 2})` }, g);
+  yl.textContent = yLabel;
+  const colorOf = Object.fromEntries(series.map((s) => [s.key, s.color]));
+  const placed = points.map((p) => ({ ...p, px: f.m.l + sx(p.x), py: f.m.t + sy(p.y) }));
+  for (const p of placed) svgEl("circle", { cx: p.px, cy: p.py, r: 4.5, fill: colorOf[p.series], class: "viz-dot" }, g);
+  const ring = svgEl("circle", { r: 8, class: "viz-focus-ring", visibility: "hidden" }, g);
+  const hit = svgEl("rect", { x: f.m.l - 12, y: f.m.t - 12, width: f.iw + 24, height: f.ih + 24, fill: "transparent",
+                              tabindex: 0, class: "viz-hit", "aria-label": `${label}: arrow keys step through points` }, f.svg);
+  let idx = 0;
+  const order = placed.map((_, i) => i).sort((a, b) => placed[a].px - placed[b].px);
+  const showPoint = (p) => {
+    ring.setAttribute("cx", p.px); ring.setAttribute("cy", p.py); ring.setAttribute("visibility", "visible");
+    tip.show(p.px, p.py, p.label, describe(p).map((r) => ({ ...r, color: r.color === true ? colorOf[p.series] : r.color })));
+  };
+  hit.addEventListener("pointermove", (e) => {
+    const box = f.svg.getBoundingClientRect();
+    const mx = e.clientX - box.left; const my = e.clientY - box.top;
+    let best = null; let bd = Infinity;
+    for (const p of placed) { const d = (p.px - mx) ** 2 + (p.py - my) ** 2; if (d < bd) { bd = d; best = p; } }
+    if (best && bd <= 28 * 28) showPoint(best); else { ring.setAttribute("visibility", "hidden"); tip.hide(); }
+  });
+  hit.addEventListener("pointerleave", () => { ring.setAttribute("visibility", "hidden"); tip.hide(); });
+  hit.addEventListener("focus", () => showPoint(placed[order[idx]]));
+  hit.addEventListener("blur", () => { ring.setAttribute("visibility", "hidden"); tip.hide(); });
+  hit.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    idx = (idx + (e.key === "ArrowRight" ? 1 : -1) + order.length) % order.length;
+    showPoint(placed[order[idx]]);
+  });
+  if (series.length > 1) {
+    host.querySelector(".viz-legend")?.remove();
+    const legend = el("div", "viz-legend");
+    for (const s of series) {
+      const item = el("span", "viz-legend-item");
+      const sw = el("span", "viz-swatch dot"); sw.style.background = s.color;
+      item.append(sw, el("span", "", s.label));
+      legend.appendChild(item);
+    }
+    host.appendChild(legend);
+  }
+}
+
+// ------------------------------------------------------------------- sparkline (model metric history)
+export function sparkline(host, values, { color = "var(--series-1)" } = {}) {
+  host.replaceChildren();
+  if (values.length < 2) return;
+  const w = 96; const h = 28;
+  const min = Math.min(...values); const max = Math.max(...values);
+  const sx = (i) => 3 + (i / (values.length - 1)) * (w - 6);
+  const sy = (v) => h - 4 - ((v - min) / (max - min || 1)) * (h - 8);
+  const svg = svgEl("svg", { width: w, height: h, viewBox: `0 0 ${w} ${h}`, "aria-hidden": "true" }, host);
+  svgEl("path", { d: values.map((v, i) => `${i ? "L" : "M"}${sx(i)},${sy(v)}`).join(""), class: "viz-spark",
+                  stroke: "var(--muted)" }, svg);
+  svgEl("circle", { cx: sx(values.length - 1), cy: sy(values.at(-1)), r: 3, fill: color }, svg);
+}
+
+// ------------------------------------------------------------------- table view twin
+export function table(host, columns, rows) {
+  host.querySelector(".viz-table-wrap")?.remove();
+  const wrap = el("div", "viz-table-wrap");
+  const t = el("table", "viz-table");
+  const thead = el("thead"); const tr = el("tr");
+  for (const c of columns) { const th = el("th", c.num ? "num" : "", c.label); th.scope = "col"; tr.appendChild(th); }
+  thead.appendChild(tr);
+  const tbody = el("tbody");
+  for (const r of rows) {
+    const row = el("tr");
+    for (const c of columns) row.appendChild(el("td", c.num ? "num" : "", c.format ? c.format(r[c.key], r) : String(r[c.key] ?? "—")));
+    tbody.appendChild(row);
+  }
+  t.append(thead, tbody);
+  wrap.appendChild(t);
+  host.appendChild(wrap);
+}
