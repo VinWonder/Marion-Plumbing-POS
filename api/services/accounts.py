@@ -248,3 +248,21 @@ async def addresses(conn: AsyncConnection, customer_id: str, limit: int = 5) -> 
 
 async def admin_reset_password(conn: AsyncConnection, raw_phone: str) -> dict[str, Any]:
     """Staff-assisted reset: a temporary password to send the customer (e.g. on WhatsApp after checking
+    who they are). Every existing session ends; the customer should change it under Password & sign out."""
+    from ..schemas import normalize_phone
+
+    try:
+        phone = normalize_phone(raw_phone)
+    except ValueError as exc:
+        raise ApiError(422, "validation_error", str(exc)) from None
+    temporary = "-".join(secrets.token_hex(2) for _ in range(3))           # e.g. 3f9a-07c2-b1d4
+    new_hash = await asyncio.to_thread(hash_password, temporary)
+    cur = await conn.execute("""
+        UPDATE customer_credentials cc SET password_hash = %s, password_changed_at = now(), failed_attempts = 0,
+               locked_until = NULL
+          FROM customers c WHERE c.id = cc.customer_id AND c.phone_e164 = %s
+        RETURNING c.full_name""", (new_hash, phone))
+    row = await cur.fetchone()
+    if row is None:
+        raise ApiError(404, "not_found", "No account for that phone number")
+    return {"phone": phone, "full_name": row["full_name"], "temporary_password": temporary}
