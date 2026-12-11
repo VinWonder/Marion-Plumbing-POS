@@ -248,3 +248,253 @@ class ProductAdmin(admin.ModelAdmin):
     def save_model(self, request, obj, form, change):
         old_price = None
         if change:
+            old_price = Product.objects.filter(pk=obj.pk).values_list("base_price_kes", flat=True).first()
+        obj.slug = obj.slug or obj.sku.lower()
+        super().save_model(request, obj, form, change)
+        if not change:
+            services.ensure_inventory_rows(obj.pk)
+        if not change or (old_price is not None and old_price != obj.base_price_kes):
+            services.record_price_change(obj.pk, obj.base_price_kes)
+        photo = form.cleaned_data.get("photo") if hasattr(form, "cleaned_data") else None
+        if photo:
+            try:
+                save_product_photo(obj.sku, photo)
+                messages.success(request, f"Photo for {obj.sku} is now on the shop.")
+            except Exception as exc:                     # the product itself is saved either way
+                messages.error(request, f"The product was saved but the photo failed: {exc}")
+
+    def response_add(self, request, obj, post_url_continue=None):
+        messages.info(request, "New products start with 0 stock at every branch. Use “Adjust stock” to receive stock.")
+        return super().response_add(request, obj, post_url_continue)
+
+    def has_delete_permission(self, request, obj=None):
+        return False                                     # products are in past orders: take them off sale instead
+
+    @admin.action(description="Put selected products on sale", permissions=["change"])
+    def put_on_sale(self, request, queryset):
+        n = queryset.update(is_active=True)
+        self.message_user(request, f"{n} product(s) are on sale.", messages.SUCCESS)
+
+    @admin.action(description="Take selected products off sale", permissions=["change"])
+    def take_off_sale(self, request, queryset):
+        n = queryset.update(is_active=False)
+        self.message_user(request, f"{n} product(s) are hidden from the shop.", messages.SUCCESS)
+
+
+# ----------------------------------------------------------------------------- stock
+class ReorderLevelField(forms.IntegerField):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("min_value", 0)
+        kwargs.setdefault("max_value", services.MAX_REORDER_LEVEL)
+        kwargs.setdefault("label", "Reorder at")
+        super().__init__(**kwargs)
+
+
+class StockLevelRowForm(forms.ModelForm):
+    reorder_level = ReorderLevelField(widget=forms.NumberInput(attrs={"class": "mb-num", "style": "width:5.5em"}))
+
+    class Meta:
+        model = StockLevel
+        fields = ["reorder_level"]
+
+
+class ReorderLevelBulkForm(forms.Form):
+    reorder_level = ReorderLevelField(help_text="Warn when available stock falls to this number or below. 0 turns the warning off.")
+
+
+@admin.register(StockLevel)
+class StockLevelAdmin(BranchScopedMixin, ReadOnlyAdmin):
+    """Stock is read-only here (it changes through movements); only the reorder level is editable."""
+    list_display = ["thumb", "sku", "product_name", "branch", "quantity_on_hand", "quantity_reserved", "available_badge",
+                    "reorder_level", "adjust"]
+    list_display_links = None
+    list_filter = ["state", "branch", ("product__category", admin.RelatedOnlyFieldListFilter), "product_on_sale"]
+    search_fields = ["product__sku", "product__name"]
+    list_per_page = 100
+    list_editable = ["reorder_level"]                   # Django shows/accepts it only with change permission
+    actions = ["set_reorder_level"]
+    fields = ["product", "branch", "quantity_on_hand", "quantity_reserved", "available", "reorder_level"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("product", "branch")
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.has_perm("shop.view_stocklevel") or request.user.has_perm("shop.add_inventorymovement")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.has_perm("shop.change_stocklevel")
+
+    def get_changelist_form(self, request, **kwargs):
+        return StockLevelRowForm
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        kwargs["form"] = StockLevelRowForm
+        return super().get_form(request, obj, change, **kwargs)
+
+    def get_readonly_fields(self, request, obj=None):
+        return [f for f in self.fields if f != "reorder_level"]
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not self.has_change_permission(request):
+            actions.pop("set_reorder_level", None)
+        return actions
+
+    def save_model(self, request, obj, form, change):
+        # The view is not writable: update the inventory row it shows.
+        if staff_branch(request.user) not in (None, obj.branch):
+            raise PermissionDenied
+        services.set_reorder_level(obj.branch_id, obj.product_id, obj.reorder_level)
+
+    def log_change(self, request, obj, message):
+        return None                                      # row ids are "branch:product" text; nothing useful to link
+
+    @admin.action(description="Set the reorder level for the selected rows")
+    def set_reorder_level(self, request, queryset):
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        form = ReorderLevelBulkForm(request.POST if "apply" in request.POST else None)
+        if form.is_valid():
+            level = form.cleaned_data["reorder_level"]
+            n = services.set_reorder_levels(list(queryset.values_list("branch_id", "product_id")), level)
+            self.message_user(request, f"Reorder level set to {level} on {n} row(s).", messages.SUCCESS)
+            return None
+        return TemplateResponse(request, "admin/shop/stocklevel/set_reorder_level.html", {
+            **self.admin_site.each_context(request),
+            "title": "Set reorder level",
+            "opts": self.model._meta,
+            "form": form,
+            "rows": queryset[:50],
+            "count": queryset.count(),
+            "selected": request.POST.getlist(helpers.ACTION_CHECKBOX_NAME),
+            "select_across": request.POST.get("select_across", "0"),
+            "action": "set_reorder_level",
+        })
+
+    @admin.display(description="")
+    def thumb(self, obj):
+        return photo_html(obj.product.sku, 36)
+
+    @admin.display(ordering="product__sku", description="SKU")
+    def sku(self, obj):
+        return obj.product.sku
+
+    @admin.display(ordering="product__name", description="product")
+    def product_name(self, obj):
+        return obj.product.name
+
+    @admin.display(ordering="available", description="available")
+    def available_badge(self, obj):
+        tone = {"out_of_stock": "bad", "low_stock": "warn"}.get(obj.state, "ok")
+        return badge(str(obj.available), tone)
+
+    @admin.display(description="")
+    def adjust(self, obj):
+        url = reverse("admin:shop_inventorymovement_add") + "?" + urlencode({"branch": obj.branch_id, "product": obj.product_id})
+        return format_html('<a class="button" href="{}">Adjust</a>', url)
+
+
+class MovementForm(forms.ModelForm):
+    reason = forms.ChoiceField(choices=[(k, MovementReason(k).label) for k in services.MANUAL_REASONS])
+    delta_on_hand = forms.IntegerField(label="Quantity change",
+                                       help_text="Positive adds stock (e.g. 50 received). Negative removes it (e.g. -2 damaged).")
+    reference = forms.CharField(required=False, label="Reference / note",
+                                help_text="Supplier invoice, transfer note, or why the count changed")
+
+    class Meta:
+        model = InventoryMovement
+        fields = ["branch", "product", "reason", "delta_on_hand", "reference"]
+
+    def clean(self):
+        data = super().clean()
+        if data.get("branch") and data.get("product") and data.get("reason") and data.get("delta_on_hand") is not None:
+            try:
+                services.validate_movement(data["branch"].id, data["product"].pk, data["delta_on_hand"], data["reason"])
+            except ValidationError as exc:
+                raise ValidationError(exc.messages) from None
+        return data
+
+
+@admin.register(InventoryMovement)
+class InventoryMovementAdmin(BranchScopedMixin, admin.ModelAdmin):
+    form = MovementForm
+    list_display = ["created_at", "product", "branch", "reason", "delta_on_hand", "delta_reserved", "reference"]
+    list_filter = ["reason", "branch", ("created_at", admin.DateFieldListFilter)]
+    search_fields = ["product__sku", "product__name", "reference"]
+    autocomplete_fields = ["product"]
+    date_hierarchy = "created_at"
+    list_per_page = 100
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("product", "branch")
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "branch":
+            branch = staff_branch(request.user)
+            kwargs["queryset"] = Branch.objects.filter(pk=branch.pk) if branch else Branch.objects.filter(is_active=True)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def get_changeform_initial_data(self, request):
+        initial = super().get_changeform_initial_data(request)
+        branch = staff_branch(request.user)
+        if branch and "branch" not in initial:
+            initial["branch"] = branch.pk
+        return initial
+
+    def save_model(self, request, obj, form, change):
+        reference = form.cleaned_data.get("reference") or ""
+        reference = f"{reference} (by {request.user.get_username()})".strip()
+        obj.pk = services.record_movement(obj.branch_id, obj.product_id, obj.delta_on_hand, obj.reason, reference)
+        obj.reference = reference
+
+    def response_add(self, request, obj, post_url_continue=None):
+        if "_addanother" in request.POST:
+            return super().response_add(request, obj, post_url_continue)
+        stock = services.product_stock(obj.product_id)
+        now = next((r["on_hand"] for r in stock if r["branch_id"] == obj.branch_id), None)
+        self.message_user(request, f"{obj.product.sku} at {obj.branch.name}: {obj.delta_on_hand:+d}. Now {now} on hand.",
+                          messages.SUCCESS)
+        url = reverse("admin:shop_stocklevel_changelist") + "?" + urlencode({"q": obj.product.sku})
+        return HttpResponseRedirect(url)
+
+    def has_change_permission(self, request, obj=None):
+        return False                                     # movements are a permanent record
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+# ----------------------------------------------------------------------------- orders
+class PaymentInline(admin.TabularInline):
+    model = Payment
+    extra = 0
+    can_delete = False
+    fields = ["method", "status", "amount_kes", "payer_phone_e164", "mpesa_receipt_number", "result_desc",
+              "initiated_at", "completed_at"]
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+class FulfilmentFilter(admin.SimpleListFilter):
+    title = "fulfilment"
+    parameter_name = "fulfilment"
+
+    def lookups(self, request, model_admin):
+        return [("delivery", "Delivery"), ("pickup", "Pickup")]
+
+    def queryset(self, request, queryset):
+        if self.value() == "delivery":
+            return queryset.filter(delivery_sub_county__isnull=False)
+        if self.value() == "pickup":
+            return queryset.filter(delivery_sub_county__isnull=True)
+        return queryset
+
+
+ORDER_ACTIONS = {
+    "pack": "Start packing", "dispatch": "Mark dispatched", "deliver": "Mark delivered / collected",
+    "cancel": "Cancel unpaid order", "refund": "Refund and restock",
