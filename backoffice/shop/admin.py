@@ -1248,3 +1248,153 @@ class FlashSaleAdmin(admin.ModelAdmin):
         self.message_user(request, f"{n} sale(s) stopped. The shop goes back to normal prices within a minute.",
                           messages.SUCCESS)
 
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        self.message_user(request, "Prices on the shop update within a minute.", messages.INFO)
+
+
+# ----------------------------------------------------------------------------- reviews
+@admin.register(ProductReview)
+class ProductReviewAdmin(admin.ModelAdmin):
+    list_display = ["created_at", "product_sku", "stars", "title", "display_name", "replied", "is_published"]
+    list_display_links = ["created_at", "title"]
+    list_filter = ["is_published", "rating"]
+    search_fields = ["product__sku", "product__name", "title", "body", "display_name"]
+    date_hierarchy = "created_at"
+    fields = ["product", "customer_link", "stars", "title", "body", "display_name", "created_at", "is_published",
+              "staff_reply"]
+    readonly_fields = ["product", "customer_link", "stars", "title", "body", "display_name", "created_at"]
+    actions = ["hide", "publish"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("product", "customer")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False                                     # hide instead, so the customer's words are kept
+
+    @admin.display(ordering="product__sku", description="product")
+    def product_sku(self, obj):
+        return obj.product.sku
+
+    @admin.display(ordering="rating", description="rating")
+    def stars(self, obj):
+        return format_html('<span class="mb-stars" title="{} of 5">{}<span class="off">{}</span></span>',
+                           obj.rating, "★" * obj.rating, "★" * (5 - obj.rating))
+
+    @admin.display(description="customer")
+    def customer_link(self, obj):
+        url = reverse("admin:shop_customer_change", args=[obj.customer_id])
+        return format_html('<a href="{}">{}</a>', url, obj.customer.full_name)
+
+    @admin.display(boolean=True, description="replied")
+    def replied(self, obj):
+        return bool(obj.staff_reply)
+
+    def save_model(self, request, obj, form, change):
+        obj.staff_reply = (obj.staff_reply or "").strip() or None
+        if obj.staff_reply and len(obj.staff_reply) > 1000:
+            raise ValidationError("Keep the reply under 1000 characters.")
+        obj.save(update_fields=["is_published", "staff_reply"])
+
+    @admin.action(description="Hide the selected reviews from the shop")
+    def hide(self, request, queryset):
+        n = queryset.update(is_published=False)
+        self.message_user(request, f"{n} review(s) hidden.", messages.SUCCESS)
+
+    @admin.action(description="Show the selected reviews on the shop")
+    def publish(self, request, queryset):
+        n = queryset.update(is_published=True)
+        self.message_user(request, f"{n} review(s) published.", messages.SUCCESS)
+
+
+# ----------------------------------------------------------------------------- back-in-stock requests
+class AlertReadyFilter(admin.SimpleListFilter):
+    title = "status"
+    parameter_name = "ready"
+
+    def lookups(self, request, model_admin):
+        return [("yes", "Back in stock: tell them"), ("waiting", "Still waiting for stock"), ("done", "Already told")]
+
+    def queryset(self, request, qs):
+        stock = Exists(StockLevel.objects.filter(branch_id=OuterRef("branch_id"), product_id=OuterRef("product_id"),
+                                                 available__gt=0))
+        if self.value() == "yes":
+            return qs.filter(stock, notified_at__isnull=True)
+        if self.value() == "waiting":
+            return qs.filter(~stock, notified_at__isnull=True)
+        if self.value() == "done":
+            return qs.filter(notified_at__isnull=False)
+        return qs
+
+
+@admin.register(StockAlert)
+class StockAlertAdmin(BranchScopedMixin, admin.ModelAdmin):
+    list_display = ["created_at", "thumb", "product_name", "branch", "phone", "available_now", "notify"]
+    list_display_links = None
+    list_filter = [AlertReadyFilter, "branch"]
+    search_fields = ["product__sku", "product__name", "phone_e164"]
+    actions = ["mark_notified"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("product", "branch")
+
+    def get_changelist_instance(self, request):
+        cl = super().get_changelist_instance(request)
+        self._avail = services.alert_availability([a.pk for a in cl.result_list])
+        return cl
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_urls(self):
+        return [path("<int:pk>/notify/", self.admin_site.admin_view(self.notify_view), name="shop_stockalert_notify")] \
+            + super().get_urls()
+
+    @admin.display(description="")
+    def thumb(self, obj):
+        return photo_html(obj.product.sku, 36)
+
+    @admin.display(ordering="product__name", description="product")
+    def product_name(self, obj):
+        return obj.product.name
+
+    @admin.display(ordering="phone_e164", description="phone")
+    def phone(self, obj):
+        return "0" + obj.phone_e164[-9:]
+
+    @admin.display(description="available now")
+    def available_now(self, obj):
+        n = getattr(self, "_avail", {}).get(obj.pk, 0)
+        return badge(str(n), "ok" if n > 0 else "bad")
+
+    @admin.display(description="")
+    def notify(self, obj):
+        if obj.notified_at:
+            return format_html('<span class="mb-muted">Told {}</span>', timezone.localtime(obj.notified_at).strftime("%d %b %H:%M"))
+        if getattr(self, "_avail", {}).get(obj.pk, 0) <= 0:
+            return format_html('<span class="mb-muted">{}</span>', "Waiting for stock")
+        url = reverse("admin:shop_stockalert_notify", args=[obj.pk])
+        return format_html('<a class="button" href="{}" target="_blank" rel="noopener">Tell on WhatsApp</a>', url)
+
+    def notify_view(self, request, pk):
+        """Mark the request as handled and open WhatsApp with the message ready to send."""
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        alert = get_object_or_404(self.get_queryset(request), pk=pk)
+        link = f"{settings.STOREFRONT_URL}#/product/{alert.product.slug}"
+        text = (f"Hello from Marion Plumbing. {alert.product.name} is back in stock at {alert.branch.name}. "
+                f"Order here: {link}")
+        if not alert.notified_at:
+            StockAlert.objects.filter(pk=pk).update(notified_at=timezone.now())
+        return HttpResponseRedirect(f"https://wa.me/{alert.phone_e164.lstrip('+')}?{urlencode({'text': text})}")
+
+    @admin.action(description="Mark the selected requests as told")
+    def mark_notified(self, request, queryset):
+        n = queryset.filter(notified_at__isnull=True).update(notified_at=timezone.now())
+        self.message_user(request, f"{n} request(s) marked as told.", messages.SUCCESS)
