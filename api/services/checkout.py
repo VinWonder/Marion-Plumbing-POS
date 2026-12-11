@@ -498,3 +498,90 @@ async def order_status(conn: AsyncConnection, order_number: str, token: str) -> 
         FROM orders o JOIN branches b ON b.id = o.fulfillment_branch_id
         LEFT JOIN sub_counties sc ON sc.id = o.delivery_sub_county_id
         WHERE o.order_number = %s""", (order_number,))
+    order = await cur.fetchone()
+    if order is None:
+        raise not_found("Order")
+    check_order_token(order["id"], token)
+    cur = await conn.execute("""
+        SELECT oi.line_no, p.sku, p.name, oi.quantity, oi.unit_price_kes::float8 AS unit_price_kes,
+               oi.line_total_kes::float8 AS line_total_kes
+        FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE oi.order_id = %s ORDER BY oi.line_no""",
+                             (order["id"],))
+    items = await cur.fetchall()
+    cur = await conn.execute("""
+        SELECT method::text AS method, status::text AS status, amount_kes::float8 AS amount_kes,
+               mpesa_receipt_number AS receipt, result_desc, initiated_at, completed_at
+        FROM payments WHERE order_id = %s ORDER BY initiated_at""", (order["id"],))
+    payments = await cur.fetchall()
+    message = STATUS_MESSAGES.get(order["status"], order["status"])
+    if order["status"] == "cancelled" and order["status_reason"]:
+        message = f"{message}: {order['status_reason']}"
+    whatsapp_url = (order.pop("whatsapp_payload") or {}).get("url")
+    return {**{k: v for k, v in order.items() if k not in ("id", "status_reason")}, "status_message": message,
+            "items": items, "payments": payments, "whatsapp_url": whatsapp_url}
+
+
+async def expire_reservations(pool: AsyncConnectionPool) -> int:
+    """Cancel unpaid orders whose reservation window has passed and release their stock."""
+    expired = 0
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute("""
+                SELECT o.id::text AS id, o.order_number, o.fulfillment_branch_id
+                FROM orders o
+                WHERE o.status = 'awaiting_payment' AND o.reservation_expires_at < now()
+                  AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.status = 'pending'
+                                  AND p.initiated_at > now() - interval '3 minutes')
+                ORDER BY o.reservation_expires_at LIMIT 200
+                FOR UPDATE OF o SKIP LOCKED""")
+            for order in await cur.fetchall():
+                await release_stock(conn, order)
+                # Payment rows stay untouched: a late Daraja success must still be honoured
+                # (apply_payment_success re-reserves stock or holds the order for review).
+                await conn.execute("""
+                    UPDATE orders SET status = 'cancelled', status_reason = 'Payment window expired' WHERE id = %s""",
+                                   (order["id"],))
+                expired += 1
+    return expired
+
+
+async def review_order(conn: AsyncConnection, order_number: str, decision: str, notes: str | None) -> dict[str, Any]:
+    async with conn.transaction():
+        cur = await conn.execute("SELECT id::text AS id FROM orders WHERE order_number = %s", (order_number,))
+        row = await cur.fetchone()
+        if row is None:
+            raise not_found("Order")
+        order = await _lock_order(conn, row["id"])
+        if order["status"] != "held_for_review":
+            raise ApiError(409, "not_in_review", f"Order is {order['status']}, not held_for_review")
+        cur = await conn.execute("""
+            SELECT coalesce(sum(amount_kes), 0)::float8 AS paid FROM payments WHERE order_id = %s AND status = 'success'""",
+                                 (order["id"],))
+        paid = (await cur.fetchone())["paid"] + 0.5 >= order["total_kes"]
+        await conn.execute("""
+            INSERT INTO fraud_labels (order_id, is_fraud, source, notes) VALUES (%s, %s, 'manual_review', %s)
+            ON CONFLICT (order_id) DO UPDATE SET is_fraud = EXCLUDED.is_fraud, source = EXCLUDED.source,
+                   notes = EXCLUDED.notes, labeled_at = now()""", (order["id"], decision == "reject", notes))
+        if decision == "approve":
+            if paid:
+                await commit_sale(conn, order)
+                status, reason = "paid", None
+                await conn.execute("""UPDATE orders SET status = 'paid', reservation_expires_at = NULL,
+                                      status_reason = NULL WHERE id = %s""", (order["id"],))
+            else:
+                shortages = await reserve_stock(conn, order)
+                if shortages:
+                    raise ApiError(409, "insufficient_stock", "Stock is no longer available for this order", shortages)
+                status, reason = "awaiting_payment", "Approved in review; awaiting payment"
+                await conn.execute("""
+                    UPDATE orders SET status = 'awaiting_payment', status_reason = %s,
+                           reservation_expires_at = now() + make_interval(mins => %s) WHERE id = %s""",
+                                   (reason, settings.reservation_minutes_mpesa, order["id"]))
+        else:
+            await release_stock(conn, order)
+            status = "cancelled"
+            reason = "Rejected after fraud review" + (" - refund due" if paid else "")
+            await conn.execute("UPDATE orders SET status = 'cancelled', status_reason = %s WHERE id = %s",
+                               (reason, order["id"]))
+    return {"order_number": order_number, "status": status, "status_reason": reason, "refund_due": paid and
+            decision == "reject"}
