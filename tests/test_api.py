@@ -248,3 +248,139 @@ def test_stk_push_failure_is_reported_not_raised(client, sku):
     q = quote(client, [(sku["ADH-PTFE"], 1)], {"type": "pickup", "branch_id": NYM})
     co = checkout(client, q["quote_token"], "0712000000")     # mock rejects numbers ending in 000
     assert co["payment"]["status"] == "failed" and co["payment"]["error"]
+    assert co["status"] == "awaiting_payment"
+
+
+def test_quote_token_cannot_be_tampered(client, sku):
+    q = quote(client, [(sku["ADH-PTFE"], 1)], {"type": "pickup", "branch_id": NYM})
+    body, sig = q["quote_token"].split(".")
+    forged = body[:-2] + ("A" if body[-2] != "A" else "B") + body[-1] + "." + sig
+    r = client.post("/api/checkout", json={"quote_token": forged, "customer": {"phone": new_phone(),
+                                                                               "full_name": "Mallory"},
+                                           "payment_method": "mpesa_stk"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_token"
+
+
+def test_order_status_requires_token(client, sku):
+    q = quote(client, [(sku["ADH-PTFE"], 1)], {"type": "pickup", "branch_id": NYM})
+    co = checkout(client, q["quote_token"], new_phone())
+    assert client.get(f"/api/orders/{co['order_number']}", params={"token": "x" * 32}).status_code == 403
+
+
+def test_insufficient_stock_is_409_with_alternatives(client, db, sku):
+    total = db.execute("SELECT sum(quantity_on_hand)::int AS n FROM inventory WHERE product_id = %s",
+                       (sku["PMP-BH"],)).fetchone()["n"]
+    body = quote(client, [(sku["PMP-BH"], total + 1)], {"type": "pickup", "branch_id": NYM}, expect=409)
+    assert body["error"]["code"] == "insufficient_stock"
+
+
+def test_whatsapp_checkout_paid_by_paybill(client, db, sku):
+    q = quote(client, [(sku["TAP-PT"], 2), (sku["CON-WK"], 1)], {"type": "pickup", "branch_id": NYM},
+              channel="whatsapp")
+    co = checkout(client, q["quote_token"], new_phone(), "Baraka Juma", method="whatsapp")
+    assert co["whatsapp_url"].startswith("https://wa.me/254700100200?text=")
+    assert co["order_number"] in co["whatsapp_url"] and co["payment"]["account_reference"] == co["order_number"]
+    payload = db.execute("SELECT whatsapp_payload FROM orders WHERE order_number = %s",
+                         (co["order_number"],)).fetchone()["whatsapp_payload"]
+    assert payload["total"] == co["total_kes"] and len(payload["lines"]) == 2
+
+    bad = client.post("/api/payments/simulate/c2b", json={"order_number": "MPS-1", "amount_kes": 10}).json()
+    assert bad["validation"]["ResultCode"] == "C2B00012"
+    paid = client.post("/api/payments/simulate/c2b", json={"order_number": co["order_number"],
+                                                           "amount_kes": co["total_kes"]}).json()
+    assert paid["confirmation"]["order_status"] in ("paid", "held_for_review")
+    assert approve_if_held(client, co["order_number"], co["order_token"]) == "paid"
+
+
+def test_reservation_expiry_releases_stock_and_late_payment_is_honoured(client, db, sku):
+    q = quote(client, [(sku["GI-E12"], 4)], {"type": "pickup", "branch_id": NYM})
+    before = stock(db, NYM, sku["GI-E12"])
+    co = checkout(client, q["quote_token"], new_phone())
+    db.execute("""UPDATE orders SET reservation_expires_at = now() - interval '1 minute' WHERE order_number = %s""",
+               (co["order_number"],))
+    db.execute("""UPDATE payments SET initiated_at = now() - interval '10 minutes'
+                  WHERE checkout_request_id = %s""", (co["payment"]["checkout_request_id"],))
+    r = client.post("/api/admin/jobs/expire-reservations", headers=ADMIN)
+    assert r.json()["expired_orders"] >= 1
+    assert order(client, co["order_number"], co["order_token"])["status"] == "cancelled"
+    assert stock(db, NYM, sku["GI-E12"]) == before
+
+    # The customer's PIN entry lands after expiry: honour it, re-reserving stock.
+    outcome = simulate(client, co["payment"]["checkout_request_id"])
+    assert outcome["order_status"] in ("paid", "held_for_review")
+    assert approve_if_held(client, co["order_number"], co["order_token"]) == "paid"
+    assert stock(db, NYM, sku["GI-E12"])["quantity_on_hand"] == before["quantity_on_hand"] - 4
+
+
+def test_fraud_gate_holds_risky_order_and_review_writes_label(client, db, sku):
+    turkana = db.execute("SELECT id FROM sub_counties WHERE name = 'Turkana Central'").fetchone()["id"]
+    kampala = {"cf-iplatitude": "0.3476", "cf-iplongitude": "32.5825"}
+    device = "fp_test_" + secrets.token_hex(6)
+    item = next(s for s in ("WH-LZ-DU", "WH-LZ-AD", "PMP-SF")
+                if db.execute("SELECT max(quantity_on_hand - quantity_reserved) AS a FROM inventory WHERE product_id = %s",
+                              (sku[s],)).fetchone()["a"] >= 2)
+    mule = new_phone()
+    held = None
+    for _ in range(3):              # several fresh accounts on one device, paid by the same mule line
+        q = quote(client, [(sku[item], 2)], {"type": "delivery", "sub_county_id": turkana, "address_line": "Box 1"})
+        co = checkout(client, q["quote_token"], new_phone(), "New Account", payer=mule, device=device, headers=kampala)
+        if co["status"] == "held_for_review":
+            held = co
+            break
+        for code in (2001, 1):      # wrong PIN, insufficient balance, then success
+            simulate(client, co["payment"]["checkout_request_id"], code)
+            co["payment"] = client.post(f"/api/orders/{co['order_number']}/pay",
+                                        json={"order_token": co["order_token"], "payer_phone": new_phone()}).json()
+        outcome = simulate(client, co["payment"]["checkout_request_id"])
+        if outcome["order_status"] == "held_for_review":
+            held = co
+            break
+    assert held is not None, "risky orders should be held by the fraud gate"
+    score = db.execute("SELECT fraud_score::float8 AS s FROM orders WHERE order_number = %s",
+                       (held["order_number"],)).fetchone()["s"]
+    assert score > 0.5
+
+    queue = client.get("/api/admin/orders/review-queue", headers=ADMIN).json()
+    assert any(o["order_number"] == held["order_number"] for o in queue)
+    r = client.post(f"/api/admin/orders/{held['order_number']}/review", headers=ADMIN,
+                    json={"decision": "reject", "notes": "test: mule pattern"})
+    assert r.status_code == 200 and r.json()["status"] == "cancelled"
+    label = db.execute("""SELECT fl.is_fraud FROM fraud_labels fl JOIN orders o ON o.id = fl.order_id
+                          WHERE o.order_number = %s""", (held["order_number"],)).fetchone()
+    assert label["is_fraud"] is True
+    outstanding = db.execute("""SELECT coalesce(sum(delta_reserved), 0) AS n FROM inventory_movements
+                                WHERE reference = %s""", (held["order_number"],)).fetchone()["n"]
+    assert outstanding == 0
+
+
+def test_callback_rejects_bad_token_and_survives_garbage(client, db):
+    assert client.post("/api/payments/hooks/stk/wrong", json={}).status_code == 403
+    r = client.post("/api/payments/hooks/stk/test-callback-token", json={"Body": {"stkCallback": {"x": 1}}})
+    assert r.status_code == 200 and r.json() == {"ResultCode": 0, "ResultDesc": "Accepted"}
+    row = db.execute("""SELECT processing_error FROM mpesa_callbacks ORDER BY id DESC LIMIT 1""").fetchone()
+    assert row["processing_error"]
+
+
+def test_products_batch_keeps_order_skips_unknown_and_validates(client, sku):
+    ids = [sku["VAL-SC12"], sku["PPR-E20"]]
+    unknown = str(uuid.uuid4())
+    body = client.get("/api/products/batch", params={"ids": ",".join([ids[1], unknown, ids[0], ids[1]])}).json()
+    assert [p["id"] for p in body] == [ids[1], ids[0]]          # request order, duplicates and unknown ids dropped
+    assert all("stock" in p and p["price_kes"] > 0 for p in body)
+    assert client.get("/api/products/batch", params={"ids": "not-a-uuid"}).status_code == 422
+    too_many = ",".join(str(uuid.uuid4()) for _ in range(25))
+    assert client.get("/api/products/batch", params={"ids": too_many}).status_code == 422
+    assert client.get("/api/products/val-sc12").status_code == 200   # the slug route is not shadowed
+
+
+def test_brands_lists_active_brands_with_counts(client):
+    r = client.get("/api/brands")
+    assert r.status_code == 200
+    brands = r.json()
+    assert brands, "seeded catalogue has brands"
+    counts = [b["product_count"] for b in brands]
+    assert counts == sorted(counts, reverse=True) and min(counts) >= 1
+    vado = next(b for b in brands if b["name"] == "Vado")
+    assert vado["top_category"] in {"valves", "taps-mixers"}
+    listed = client.get("/api/products", params={"brand": "Vado", "page_size": 48}).json()
+    assert listed["total"] == vado["product_count"]
