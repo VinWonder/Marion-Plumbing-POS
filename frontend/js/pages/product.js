@@ -248,3 +248,138 @@ export async function render(page, params) {
     areaSel.insertAdjacentHTML("beforeend", String(html`${counties.map((c) => html`<optgroup label="${c.county}">
       ${c.sub_counties.map((s) => html`<option value="${s.id}" ${s.id === preferred ? "selected" : ""}>${s.name}</option>`)}</optgroup>`)}`));
     if (preferred) estimate();
+  }).catch(() => toast("Couldn't load delivery areas", { type: "warn" }));
+  areaSel.addEventListener("change", () => {
+    try { localStorage.setItem("marion.estArea", areaSel.value); } catch { /* ignore */ }
+    estimate();
+  });
+
+  // ---- back-in-stock alert
+  const notify = page.querySelector("#notifyForm");
+  notify?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = notify.querySelector("button");
+    btn.disabled = true;
+    try {
+      const res = await api.stockAlert(p.slug, notify.phone.value, p.stock.branch_id);
+      mount("#notifyMsg", html`<span class="text-success"><i class="bi bi-check-circle-fill"></i> ${res.message}</span>`);
+      notify.querySelector(".notify-row").hidden = true;
+      track("stock_alert_view", { productId: p.id, action: "subscribe" });
+    } catch (err) {
+      mount("#notifyMsg", html`<span class="text-danger">${err.details?.[0]?.msg?.replace(/^Value error, /, "Phone ") || errorMessage(err)}</span>`);
+      btn.disabled = false;
+    }
+  });
+
+  startCountdowns();
+  reveal(page);
+  page.addEventListener("countdown:end", () => toast("The flash sale on this item has ended. Prices are back to normal.", { type: "info" }), { once: true });
+  loadReviews(page, p);
+
+  refreshLine();
+  return () => estCtrl?.abort();
+}
+
+
+// ------------------------------------------------------------------- reviews
+const STAR_WORDS = ["", "Poor", "Fair", "Good", "Very good", "Excellent"];
+
+function reviewForm(mine) {
+  const r = mine?.rating || 0;
+  return html`<form class="review-form" id="reviewForm" novalidate>
+    <h3>${mine ? "Edit your review" : "Review this product"}</h3>
+    <div class="star-input" role="radiogroup" aria-label="Your rating">${[1, 2, 3, 4, 5].map((n) => html`
+      <label title="${STAR_WORDS[n]}"><input type="radio" name="rating" value="${n}" ${n === r ? "checked" : ""} required>
+        <i class="bi bi-star-fill" aria-hidden="true"></i><span class="visually-hidden">${n} stars</span></label>`)}
+      <span class="star-word" id="starWord">${STAR_WORDS[r] || "Tap a star"}</span></div>
+    <input class="form-control" name="title" maxlength="80" placeholder="Headline, e.g. Fits standard 1/2&quot; threads" value="${mine?.title || ""}">
+    <textarea class="form-control" name="body" rows="3" maxlength="1500" placeholder="What did you use it for? How was the quality and fit?">${mine?.body || ""}</textarea>
+    <div class="d-flex gap-2 align-items-center flex-wrap"><button class="btn-pill" type="submit">${mine ? "Update review" : "Post review"}</button>
+      ${mine ? html`<button class="btn-link-x" type="button" id="reviewDelete">Delete my review</button>` : ""}
+      <span class="small" id="reviewMsg" role="status"></span></div>
+    ${mine && !mine.is_published ? html`<p class="small text-warning mb-0">Staff have hidden this review from the shop.</p>` : ""}
+  </form>`;
+}
+
+function reviewsHtml(r, p) {
+  const dist = [5, 4, 3, 2, 1].map((n) => [n, r.distribution[String(n)] || 0]);
+  const signedIn = !!state.session;
+  const cta = r.can_review ? reviewForm(r.mine)
+    : signedIn ? html`<div class="review-cta"><i class="bi bi-bag-check"></i><span>Reviews come from customers who bought this product. Once your order is paid, you can review it here.</span></div>`
+    : html`<div class="review-cta"><i class="bi bi-person-circle"></i><span>Bought this from Marion? <a href="#/account/sign-in?next=${encodeURIComponent(`/product/${p.slug}`)}">Sign in</a> to leave a review.</span></div>`;
+  if (!r.count) {
+    return html`<div class="reviews-grid"><div class="reviews-summary empty-rev"><i class="bi bi-chat-square-heart"></i>
+      <strong>No reviews yet</strong><span>Be the first to say how it worked on your job.</span></div><div>${cta}</div></div>`;
+  }
+  return html`<div class="reviews-grid">
+    <div class="reviews-summary"><div class="rev-score">${r.average.toFixed(1)}<small>/5</small></div>
+      ${stars(r.average, r.count, { size: "lg", showCount: false })}<span class="muted small">${r.count} review${r.count === 1 ? "" : "s"}</span>
+      <ul class="rev-bars">${dist.map(([n, c]) => html`<li><span>${n} <i class="bi bi-star-fill"></i></span>
+        <span class="bar"><span style="width:${r.count ? Math.round((c / r.count) * 100) : 0}%"></span></span><span>${c}</span></li>`)}</ul></div>
+    <div>${cta}
+      <div class="rev-tools"><label class="small muted" for="revSort">Sort</label>
+        <select class="form-select form-select-sm w-auto" id="revSort"><option value="recent">Newest</option><option value="high">Highest rated</option><option value="low">Lowest rated</option></select></div>
+      <ul class="rev-list" id="revList">${r.items.map(reviewItem)}</ul>
+      ${r.count > r.items.length ? html`<button class="btn-pill-outline sm" id="revMore">Show more reviews</button>` : ""}</div></div>`;
+}
+
+const reviewItem = (x) => html`<li class="rev-item">
+  <div class="rev-top">${stars(x.rating, 1, { showCount: false })}<strong>${x.title || STAR_WORDS[x.rating]}</strong></div>
+  ${x.body ? html`<p>${x.body}</p>` : ""}
+  <div class="rev-by"><span class="rev-avatar">${x.display_name.slice(0, 1)}</span>${x.display_name}
+    <span class="verified"><i class="bi bi-patch-check-fill"></i> Verified buyer</span><span class="muted">· ${timeAgo(x.created_at)}</span></div>
+  ${x.staff_reply ? html`<div class="rev-reply"><strong><i class="bi bi-shop"></i> Marion Plumbing replied</strong><p>${x.staff_reply}</p></div>` : ""}
+</li>`;
+
+async function loadReviews(page, p) {
+  const box = page.querySelector("#reviewsBody");
+  let sort = "recent";
+  let shown = 0;
+  const load = async (append = false) => {
+    try {
+      const r = await api.reviews(p.slug, { sort, offset: append ? shown : 0, limit: 10 });
+      if (append) {
+        page.querySelector("#revList").insertAdjacentHTML("beforeend", String(html`${r.items.map(reviewItem)}`));
+        shown += r.items.length;
+        if (shown >= r.count) page.querySelector("#revMore")?.remove();
+        return;
+      }
+      shown = r.items.length;
+      mount(box, reviewsHtml(r, p));
+      const sel = box.querySelector("#revSort");
+      if (sel) sel.value = sort;
+    } catch (err) {
+      mount(box, html`<p class="muted">${errorMessage(err)}</p>`);
+    }
+  };
+  box.addEventListener("change", (e) => {
+    if (e.target.id === "revSort") { sort = e.target.value; load(); }
+    if (e.target.name === "rating") mount("#starWord", STAR_WORDS[Number(e.target.value)]);
+  });
+  box.addEventListener("click", async (e) => {
+    if (e.target.id === "revMore") load(true);
+    if (e.target.id === "reviewDelete") {
+      if (!confirm("Delete your review?")) return;
+      await api.deleteReview(p.slug).catch(() => {});
+      toast("Your review was deleted.", { type: "info" });
+      load();
+    }
+  });
+  box.addEventListener("submit", async (e) => {
+    if (e.target.id !== "reviewForm") return;
+    e.preventDefault();
+    const f = e.target;
+    const rating = Number(f.rating.value);
+    if (!rating) { mount("#reviewMsg", html`<span class="text-danger">Choose 1 to 5 stars.</span>`); return; }
+    f.querySelector("button[type=submit]").disabled = true;
+    try {
+      await api.writeReview(p.slug, { rating, title: f.title.value.trim() || null, body: f.body.value.trim() || null });
+      toast("Thanks! Your review is live.", { type: "ok" });
+      load();
+    } catch (err) {
+      mount("#reviewMsg", html`<span class="text-danger">${errorMessage(err)}</span>`);
+      f.querySelector("button[type=submit]").disabled = false;
+    }
+  });
+  await load();
+}
