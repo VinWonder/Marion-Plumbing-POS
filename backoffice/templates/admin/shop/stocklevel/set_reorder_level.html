@@ -1,0 +1,44 @@
+{% extends "admin/base_site.html" %}
+{% load i18n admin_urls %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">Home</a>
+  &rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">Stock levels</a>
+  &rsaquo; Set reorder level
+</div>
+{% endblock %}
+
+{% block content %}
+<div class="mb-card" style="max-width:640px">
+  <p>The shop warns that stock is low (and the home page counts it) when the available quantity falls to the
+     reorder level or below. This changes <strong>{{ count }}</strong> row{{ count|pluralize }}.</p>
+
+  <form method="post" action="">{% csrf_token %}
+    {% for pk in selected %}<input type="hidden" name="_selected_action" value="{{ pk }}">{% endfor %}
+    <input type="hidden" name="select_across" value="{{ select_across }}">
+    <input type="hidden" name="action" value="{{ action }}">
+    <input type="hidden" name="apply" value="1">
+    {{ form.non_field_errors }}
+    <p>
+      <label for="{{ form.reorder_level.id_for_label }}"><strong>{{ form.reorder_level.label }}</strong></label><br>
+      {{ form.reorder_level }}
+      {{ form.reorder_level.errors }}
+    </p>
+    <p class="mb-help">{{ form.reorder_level.help_text }}</p>
+    <input type="submit" class="default" value="Set reorder level">
+    <a class="button" href="{% url opts|admin_urlname:'changelist' %}" style="margin-left:.5rem">Cancel</a>
+  </form>
+
+  <table class="mb-table" style="margin-top:1.25rem">
+    <thead><tr><th>SKU</th><th>Product</th><th>Branch</th><th>Available</th><th>Reorder at now</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr><td>{{ r.product.sku }}</td><td>{{ r.product.name }}</td><td>{{ r.branch.name }}</td>
+          <td>{{ r.available }}</td><td>{{ r.reorder_level }}</td></tr>
+    {% endfor %}
+    {% if count > rows|length %}<tr><td colspan="5">… and {{ count|add:"-50" }} more</td></tr>{% endif %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
